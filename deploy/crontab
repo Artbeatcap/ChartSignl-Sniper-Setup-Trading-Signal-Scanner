@@ -22,5 +22,11 @@ SHELL=/bin/bash
 # flock prevents duplicate instances if cron fires while already running.
 20 13 * * 1-5 . /etc/environment; flock -n /tmp/intraday.lock -c "cd /app && /usr/local/bin/python main.py intraday >> /app/logs/intraday.log 2>&1"
 
+# News Momentum — Tier 1 ignition + Tier 3 day-2 retest (every 5m, 9:00–3:55 PM ET)
+*/5 13-19 * * 1-5 . /etc/environment; cd /app && /usr/local/bin/python news_momentum_alerts.py --mode intraday >> /app/logs/news_momo.log 2>&1
+
+# News Momentum — Tier 2 trend-day classifier (4:10 PM ET = 20:10 UTC; settled close)
+10 20 * * 1-5 . /etc/environment; cd /app && /usr/local/bin/python news_momentum_alerts.py --mode eod >> /app/logs/news_momo.log 2>&1
+
 # Required trailing newline
 
