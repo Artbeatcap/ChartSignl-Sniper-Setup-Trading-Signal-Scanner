@@ -17,6 +17,7 @@ import logging
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 
+from live_gap import quote_premarket, read_rows, record_decision, rows_for_morning, upsert_rows
 from market_clock import now_et, today_et
 from pathlib import Path
 from typing import Optional
@@ -339,8 +340,27 @@ class EarningsBeatFadeScanner:
         """Evaluate abnormal-gap watchlist — alert on setup, not rollover confirmation."""
         logger.info("═══ MORNING CHECK: Major Abnormal Gap Fade ═══")
 
-        watchlist = self._load_watchlist()
-        if not watchlist:
+        active, stale = rows_for_morning(self._read_rows(), today_et())
+        stale_closes = 0
+        for row in stale:
+            ticker = row.get("ticker") or "?"
+            quote = quote_premarket(self.client, ticker, minutes=self.bc.ema_timeframe_minutes)
+            prior = quote["prior"]
+            decision = (
+                f"suppress stale watchlist row {row.get('scan_date') or 'missing'}"
+                if prior.ok
+                else f"suppress stale_prev_close wanted {prior.day} got {prior.got}"
+            )
+            record_decision(
+                ticker, prior.day, prior.close, quote["pm"], quote["gap"], quote["atr"],
+                decision, suspect=quote["suspect"], target=quote["target"] if prior.ok else None,
+            )
+            if not prior.ok:
+                stale_closes += 1
+        if stale_closes:
+            logger.info("stale_prev_close: skipped %d ticker(s)", stale_closes)
+        watchlist = active
+        if not watchlist and not stale:
             logger.info("Abnormal gap fade watchlist is empty.")
             return []
 
@@ -371,48 +391,55 @@ class EarningsBeatFadeScanner:
         cluster_ctx=None,
     ) -> Optional[EarningsBeatFadeAlert]:
         ticker = candidate["ticker"]
-        today = now_et().strftime("%Y-%m-%d")
-        prior_close = float(candidate.get("close_price", 0.0) or 0.0)
-        daily_atr_val = candidate.get("daily_atr")
-
-        if prior_close <= 0:
+        quote = quote_premarket(self.client, ticker, minutes=self.bc.ema_timeframe_minutes)
+        prior = quote["prior"]
+        if not prior.ok or not prior.close:
+            record_decision(
+                ticker, prior.day, None, quote["pm"], None, None,
+                f"suppress stale_prev_close wanted {prior.day} got {prior.got}",
+            )
             return None
 
-        bars = self.client.get_intraday_bars(
-            ticker,
-            minutes=self.bc.ema_timeframe_minutes,
-            date=today,
-            extended_hours=True,
-        )
-        if not bars or len(bars) < self.bc.ema_period + 1:
+        bars = quote["bars"]
+        prior_close = float(prior.close)
+        current_price = quote["pm"]
+        gap_pct = quote["gap"]
+        daily_atr_val = quote["atr"] if quote["atr"] else candidate.get("daily_atr")
+        if not bars or current_price is None or gap_pct is None or len(bars) < self.bc.ema_period + 1:
+            record_decision(
+                ticker, prior.day, prior_close, current_price, gap_pct, quote["atr"],
+                "suppress insufficient premarket bars", suspect=quote["suspect"],
+            )
+            return None
+        if gap_pct < self.bc.min_gap_up_pct:
+            record_decision(
+                ticker, prior.day, prior_close, current_price, gap_pct, quote["atr"],
+                f"suppress live gap {gap_pct:+.1f}% below min {self.bc.min_gap_up_pct:.1f}%",
+                suspect=quote["suspect"], target=quote["target"],
+            )
             return None
 
-        opens = np.array([b["o"] for b in bars], dtype=float)
         closes = np.array([b["c"] for b in bars], dtype=float)
         highs = np.array([b["h"] for b in bars], dtype=float)
         lows = np.array([b["l"] for b in bars], dtype=float)
         volumes = np.array([b.get("v", b.get("volume", 0)) for b in bars], dtype=float)
-
-        gap_open = float(opens[0])
-        current_price = float(closes[-1])
         pm_high = float(np.max(highs))
         pm_low = float(np.min(lows))
 
-        gap_pct = ((gap_open - prior_close) / prior_close) * 100.0
-        if gap_pct < self.bc.min_gap_up_pct:
-            logger.debug(f"    {ticker}: gap {gap_pct:.1f}% below min {self.bc.min_gap_up_pct}%")
-            return None
-
         if not daily_atr_val or float(daily_atr_val) <= 0:
-            logger.debug(f"    {ticker}: no daily ATR — skipping abnormal-move gate")
+            record_decision(
+                ticker, prior.day, prior_close, current_price, gap_pct, None,
+                "suppress no daily ATR",
+            )
             return None
 
-        gap_dollars = gap_open - prior_close
+        gap_dollars = current_price - prior_close
         gap_atr_multiple = gap_dollars / float(daily_atr_val)
         if gap_atr_multiple < self.bc.min_gap_atr_multiple:
-            logger.debug(
-                f"    {ticker}: gap {gap_atr_multiple:.1f}x ATR below min "
-                f"{self.bc.min_gap_atr_multiple}x"
+            record_decision(
+                ticker, prior.day, prior_close, current_price, gap_pct, daily_atr_val,
+                f"suppress gap {gap_atr_multiple:.1f}x ATR below min {self.bc.min_gap_atr_multiple}x",
+                suspect=quote["suspect"],
             )
             return None
 
@@ -445,7 +472,10 @@ class EarningsBeatFadeScanner:
         holding_pm_high = current_price >= pm_high * 0.995
 
         if self.bc.require_below_9ema and not (is_red and below_9ema):
-            logger.debug(f"    {ticker}: require_below_9ema enabled — rollover not confirmed")
+            record_decision(
+                ticker, prior.day, prior_close, current_price, gap_pct, daily_atr_val,
+                "suppress PM low break not confirmed", suspect=quote["suspect"],
+            )
             return None
 
         add_levels = []
@@ -456,21 +486,22 @@ class EarningsBeatFadeScanner:
         if vwap_current:
             add_levels.append(f"VWAP ${vwap_current:.2f}")
         add_zone = " / ".join(add_levels) if add_levels else "65 EMA / supertrend resistance"
+        prior_phrase = f" vs prior close ${prior_close:.2f} ({prior.day.isoformat()})"
 
         if is_red and below_9ema:
             entry = (
                 f"Rejection confirmed — short break below PM low ${pm_low:.2f} after abnormal gap "
-                f"(+{gap_pct:.1f}%, {gap_atr_multiple:.1f}x ATR); add into {add_zone}"
+                f"(+{gap_pct:.1f}%, {gap_atr_multiple:.1f}x ATR){prior_phrase}; add into {add_zone}"
             )
         elif holding_pm_high:
             entry = (
                 f"Holding PM high ${pm_high:.2f} — wait for first 1-5 min rejection candle after open, "
-                f"then fade; add into {add_zone}"
+                f"then fade{prior_phrase}; add into {add_zone}"
             )
         else:
             entry = (
                 f"Abnormal gap (+{gap_pct:.1f}%, {gap_atr_multiple:.1f}x ATR) — fade on break below "
-                f"PM low ${pm_low:.2f}; add into {add_zone}"
+                f"PM low ${pm_low:.2f}{prior_phrase}; add into {add_zone}"
             )
 
         exit_plan = (
@@ -499,11 +530,15 @@ class EarningsBeatFadeScanner:
             confidence_factors.append(catalyst)
 
         confidence = "HIGH" if len(confidence_factors) >= 3 else "MEDIUM"
+        record_decision(
+            ticker, prior.day, prior_close, current_price, gap_pct, float(daily_atr_val),
+            "alert", suspect=quote["suspect"], target=quote["target"],
+        )
 
         return EarningsBeatFadeAlert(
             ticker=ticker,
             prior_close=round(prior_close, 2),
-            gap_open=round(gap_open, 2),
+            gap_open=round(current_price, 2),
             gap_pct=round(gap_pct, 1),
             gap_atr_multiple=round(gap_atr_multiple, 2),
             pm_high=round(pm_high, 2),
@@ -528,7 +563,7 @@ class EarningsBeatFadeScanner:
             entry=entry,
             exit_plan=exit_plan,
             confidence=f"{confidence} ({', '.join(confidence_factors)})" if confidence_factors else confidence,
-            scan_date=candidate.get("scan_date", ""),
+            scan_date=prior.day.isoformat(),
         )
 
     # ═══════════════════════════════════════════════════════════════════
@@ -536,62 +571,19 @@ class EarningsBeatFadeScanner:
     # ═══════════════════════════════════════════════════════════════════
 
     def _save_watchlist(self, new_candidates: list[EarningsBeatFadeCandidate]):
-        """Merge new candidates into existing watchlist (don't overwrite)."""
-        existing = self._load_watchlist()
-        existing_tickers = {c.get("ticker") for c in existing}
-
-        merged = list(existing)
-        today_str = now_et().strftime("%Y-%m-%d")
-
-        for c in new_candidates:
-            c_dict = asdict(c) if hasattr(c, "__dataclass_fields__") else c
-            ticker = c_dict.get("ticker")
-            if ticker not in existing_tickers:
-                c_dict["first_seen_date"] = c_dict.get("scan_date", today_str)
-                c_dict["days_on_watch"] = 0
-                merged.append(c_dict)
-                logger.info(f"  + New: {ticker}")
-            else:
-                logger.debug(f"  = Already watching: {ticker}")
-
+        """Replace an existing ticker with the newer row. Keep first_seen_date."""
+        incoming = []
+        for candidate in new_candidates:
+            row = asdict(candidate) if hasattr(candidate, "__dataclass_fields__") else dict(candidate)
+            row.setdefault("first_seen_date", row.get("scan_date", ""))
+            incoming.append(row)
+        merged = upsert_rows(self._read_rows(), incoming)
         self.watchlist_path.write_text(json.dumps(merged, indent=2))
-        logger.info(
-            f"Abnormal gap fade watchlist: {len(merged)} total "
-            f"({len(new_candidates)} new, {len(existing)} existing)"
-        )
+        logger.info(f"Abnormal gap fade watchlist: {len(merged)} total ({len(incoming)} from this scan)")
+
+    def _read_rows(self) -> list[dict]:
+        return read_rows(self.watchlist_path)
 
     def _load_watchlist(self) -> list[dict]:
-        """Load watchlist, keeping candidates alive for up to max_watch_days."""
-        if not self.watchlist_path.exists():
-            return []
-        try:
-            data = json.loads(self.watchlist_path.read_text())
-            today_str = now_et().strftime("%Y-%m-%d")
-            max_days = 5
-
-            active: list[dict] = []
-            for candidate in data:
-                first_seen = candidate.get("first_seen_date", candidate.get("scan_date", ""))
-                if not first_seen:
-                    continue
-                try:
-                    days_old = (
-                        datetime.strptime(today_str, "%Y-%m-%d")
-                        - datetime.strptime(first_seen, "%Y-%m-%d")
-                    ).days
-                except ValueError:
-                    continue
-
-                if days_old <= max_days:
-                    candidate["days_on_watch"] = days_old
-                    active.append(candidate)
-                else:
-                    logger.info(
-                        f"  Dropping {candidate.get('ticker', '?')} — "
-                        f"{days_old} days old (max {max_days})"
-                    )
-
-            return active
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.error(f"Abnormal gap fade watchlist file corrupt: {e}")
-            return []
+        kept, _stale = rows_for_morning(self._read_rows(), today_et())
+        return kept

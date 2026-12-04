@@ -32,6 +32,7 @@ import logging
 from typing import Optional
 
 from delivery import delivery_failed, post_webhook, set_dry_run
+from live_gap import format_decision_table, reset_decisions
 from market_clock import (
     SCHEDULES,
     fmt_et,
@@ -241,6 +242,7 @@ def run_morning(config: ScannerConfig):
         consolidator=consolidator,
     )
 
+    reset_decisions()
     total_alerts = []
 
     # Setup 6
@@ -264,6 +266,7 @@ def run_morning(config: ScannerConfig):
     total_alerts.extend(beat_alerts)
 
     alert_mgr.send_alerts_batch(total_alerts)
+    print(format_decision_table())
 
     if not total_alerts:
         logger.info("No setups triggered this morning. Patience is edge.")

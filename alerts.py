@@ -6,7 +6,7 @@ Designed to be dead simple so you actually read the alerts.
 import json
 import logging
 import os
-from delivery import post_webhook
+from delivery import dry_run, post_webhook
 from market_clock import fmt_et, now_et
 from pathlib import Path
 from typing import Any, Optional
@@ -762,6 +762,9 @@ class AlertManager:
 
     def _send_email(self, subject: str, html: str):
         """Send HTML email via SMTP (Gmail-friendly)."""
+        if dry_run():
+            print(json.dumps({"channel": "email", "payload": {"subject": subject}}))
+            return
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
         msg["From"] = f"{self.config.email_sender_name} <{self.config.email_from}>"
