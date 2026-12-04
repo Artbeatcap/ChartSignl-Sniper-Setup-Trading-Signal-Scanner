@@ -21,22 +21,24 @@ Usage:
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
 from config import ScannerConfig
-from polygon_client import PolygonClient
-from indicators import atr
+from polygon_client import PolygonClient, PolygonHTTPError
+from indicators import atr, ema, supertrend
 from scanner_orl_vwap import OrlVwapScanner, IntradayAlert
+from scanner_orh_vwap_9ema_long import OrhVwapLongScanner
 from scanner_vix import VixMonitor
 from scanner_dead_cat import DeadCatScanner
 from scanner_gap_reversal import GapReversalScanner
 from alerts import AlertManager
 from catalyst_briefing import CatalystBriefing
 from universe_builder import UniverseBuilder
+from time_utils import now_et, et_date_str, et_time_str, is_market_hours_et
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +87,12 @@ class IntradayEngine:
             slope_lookback=self.ic.ema_slope_lookback,
             range_config=self.config.range_floor,
         )
+        self.orh_long_scanner = OrhVwapLongScanner(
+            opening_range_bars=self.ic.opening_range_bars,
+            ema_period=self.ic.ema_period,
+            slope_lookback=self.ic.ema_slope_lookback,
+            range_config=self.config.range_floor,
+        )
         self.vix_monitor = VixMonitor(self.client, self.ic)
 
         # Phase 3 scanners
@@ -94,7 +102,148 @@ class IntradayEngine:
         # Session state
         self._session_date: Optional[str] = None
         self._daily_atr_cache: dict[str, float] = {}
+        self._setup8_daily_feature_cache: dict[str, dict[str, float | str | None]] = {}
+        self._spy_pct_change_5d: Optional[float] = None
         self._bar_counts: dict[str, int] = {}  # Track bars seen per ticker
+        self._last_stale_alert_epoch: float = 0.0
+        self._last_empty_alert_epoch: float = 0.0
+        self._last_http_alert_epoch: float = 0.0
+
+    _WATCHDOG_RATE_LIMIT_S = 15 * 60
+    _STALENESS_THRESHOLD_S = 120   # 1-min bars → tight window
+    _REGULAR_OPEN = "09:30"
+    _REGULAR_CLOSE = "16:00"
+    _HTTP_CRITICAL_STATUSES = (401, 403, 429)
+
+    def _send_watchdog_alert(self, content: str) -> None:
+        """Send a Discord message via AlertManager, tolerating send failures."""
+        try:
+            self.alert_mgr._send_discord({"content": content})
+        except Exception as e:
+            logger.error(f"Watchdog Discord send failed: {e}")
+
+    def _regular_hours(self, now: datetime) -> bool:
+        """True only during regular US cash session (weekday, 09:30-16:00 ET)."""
+        if now.weekday() >= 5:  # Sat/Sun
+            return False
+        return is_market_hours_et(
+            now,
+            open_time=self._REGULAR_OPEN,
+            close_time=self._REGULAR_CLOSE,
+        )
+
+    @staticmethod
+    def _before_first_regular_5m_close(now: datetime) -> bool:
+        """
+        09:30:00-09:34:59 ET has no completed 5-minute bar yet.
+        Skip empty-5m checks in this window to avoid daily false positives.
+        """
+        return now.weekday() < 5 and now.hour == 9 and now.minute < 35
+
+    def _staleness_watchdog(self, today: str, now: datetime) -> None:
+        """
+        Check that SPY's most recent 1-minute bar is <=120s old during regular
+        hours. 1-minute bars avoid the 5-minute boundary false-positive trap
+        (at 10:02 AM the latest 5-min bar is legitimately 2 min old).
+        """
+        if not self.config.alerts.discord_webhook_url:
+            return
+        if not self._regular_hours(now):
+            return
+        if time.time() - self._last_stale_alert_epoch < self._WATCHDOG_RATE_LIMIT_S:
+            return
+
+        try:
+            bars = self.client.get_intraday_bars("SPY", minutes=1, date=today)
+        except PolygonHTTPError as e:
+            self._handle_http_error("staleness", e, now)
+            return
+        except Exception as e:
+            logger.error(f"Staleness watchdog failed to fetch SPY 1m bars: {e}")
+            return
+        if not bars:
+            # Empty-bar case is handled by _empty_bars_watchdog; do not double-alert.
+            return
+
+        last_t = bars[-1].get("t")
+        if not isinstance(last_t, (int, float)):
+            return
+
+        last_dt_utc = datetime.fromtimestamp(float(last_t) / 1000.0, tz=timezone.utc)
+        age_s = (now.astimezone(timezone.utc) - last_dt_utc).total_seconds()
+        if age_s <= self._STALENESS_THRESHOLD_S:
+            return
+
+        self._last_stale_alert_epoch = time.time()
+        self._send_watchdog_alert(
+            "**SETUP SNIPER — STALE DATA**\n"
+            f"SPY last 1-min bar is **{age_s/60:.1f} min** old at "
+            f"{now.strftime('%Y-%m-%d %H:%M %Z')}.\n"
+            "Polygon feed may be delayed/broken (tier downgrade, key, outage)."
+        )
+
+    def _empty_bars_watchdog(self, today: str, now: datetime) -> None:
+        """
+        Catches the other silent-failure mode: API returns nothing (or 4xx) and
+        the scanner interprets that as "quiet market". Fires during regular
+        hours only (premarket's first window can legitimately be empty).
+        """
+        if not self.config.alerts.discord_webhook_url:
+            return
+        if not self._regular_hours(now):
+            return
+        if self._before_first_regular_5m_close(now):
+            return
+        if time.time() - self._last_empty_alert_epoch < self._WATCHDOG_RATE_LIMIT_S:
+            return
+
+        try:
+            bars = self.client.get_intraday_bars("SPY", minutes=5, date=today)
+        except PolygonHTTPError as e:
+            self._handle_http_error("empty-bars", e, now)
+            return
+        except Exception as e:
+            logger.error(f"Empty-bars watchdog request failed: {e}")
+            return
+
+        if bars:
+            return
+
+        self._last_empty_alert_epoch = time.time()
+        self._send_watchdog_alert(
+            "**SETUP SNIPER — EMPTY FEED**\n"
+            f"SPY 5-min bars returned **0 rows** at {now.strftime('%Y-%m-%d %H:%M %Z')} "
+            "during regular market hours.\n"
+            "Scanner would silently post '0 movers' — check Polygon subscription/key/outage."
+        )
+
+    def _handle_http_error(
+        self, source: str, err: PolygonHTTPError, now: datetime
+    ) -> None:
+        """
+        Immediate Discord alert for actionable HTTP statuses (401/403/429).
+        Bypasses the 15-minute rate limit but rate-limits itself to once per
+        60 seconds to avoid a tight loop if every cycle hits the same 401.
+        """
+        status = err.status_code
+        logger.error(
+            "Watchdog (%s): Polygon HTTP %s on %s (%s)",
+            source, status, err.endpoint, err.redacted_url,
+        )
+        if status not in self._HTTP_CRITICAL_STATUSES:
+            return
+        if not self.config.alerts.discord_webhook_url:
+            return
+        if time.time() - self._last_http_alert_epoch < 60:
+            return
+
+        self._last_http_alert_epoch = time.time()
+        self._send_watchdog_alert(
+            f"**SETUP SNIPER — POLYGON HTTP {status}**\n"
+            f"Source: `{source}` at {now.strftime('%Y-%m-%d %H:%M %Z')}\n"
+            f"Endpoint: `{err.endpoint}`\n"
+            "Actionable: check API key, plan tier, or rate limits."
+        )
 
     # ═══════════════════════════════════════════════════════════════════
     # MAIN LOOP
@@ -112,9 +261,9 @@ class IntradayEngine:
 
         try:
             while True:
-                now = datetime.now()
-                current_time = now.strftime("%H:%M")
-                today = now.strftime("%Y-%m-%d")
+                now = now_et()
+                current_time = et_time_str(now)
+                today = et_date_str(now)
 
                 # New session? Reset state
                 if self._session_date != today:
@@ -132,7 +281,9 @@ class IntradayEngine:
 
                 # ─── POLL CYCLE ─────────────────────────────────
                 cycle_start = time.time()
-                logger.info(f"─── Poll cycle at {now.strftime('%H:%M:%S')} ───")
+                logger.info(f"─── Poll cycle at {now.strftime('%H:%M:%S %Z')} ───")
+                self._empty_bars_watchdog(today, now)
+                self._staleness_watchdog(today, now)
 
                 self._universe_poll_cycle += 1
                 if self._universe_poll_cycle % 12 == 0:
@@ -260,7 +411,7 @@ class IntradayEngine:
         new_bars = market_bars[prev_count:]
         alert = None
         for bar in new_bars:
-            result = self.orl_scanner.process_bar(
+            short_result = self.orl_scanner.process_bar(
                 ticker=ticker,
                 open_price=bar["o"],
                 high=bar["h"],
@@ -269,8 +420,22 @@ class IntradayEngine:
                 volume=bar["v"],
                 daily_atr_value=daily_atr,
             )
-            if result:
-                alert = result  # Take the latest alert if multiple
+            if short_result:
+                self._attach_setup8_daily_features(short_result)
+                alert = short_result  # Take the latest alert if multiple
+
+            long_result = self.orh_long_scanner.process_bar(
+                ticker=ticker,
+                open_price=bar["o"],
+                high=bar["h"],
+                low=bar["l"],
+                close=bar["c"],
+                volume=bar["v"],
+                daily_atr_value=daily_atr,
+            )
+            if long_result:
+                self._attach_setup8_daily_features(long_result)
+                alert = long_result
 
         return alert
 
@@ -341,6 +506,8 @@ class IntradayEngine:
     def _send_entry_signal(self, alert: IntradayAlert):
         """Send full alert with levels table for entry signals."""
         now = datetime.now().strftime("%H:%M")
+        direction = str(getattr(alert, "direction", "SHORT")).upper()
+        emoji = "🟡" if direction == "LONG" else "🔴"
         exit_display = alert.exit_plan
         if alert.stop_was_widened and alert.floor_source:
             exit_display = f"{alert.exit_plan} — {alert.floor_source}"
@@ -361,7 +528,7 @@ class IntradayEngine:
 
         # Console
         print(f"\n{'━' * 50}")
-        print(f"  🔴 ENTRY SIGNAL — {alert.ticker} (SHORT)")
+        print(f"  {emoji} ENTRY SIGNAL — {alert.ticker} ({direction})")
         print(f"  {alert.setup}")
         print(f"{'━' * 50}")
         print(f"  {alert.message}")
@@ -374,7 +541,7 @@ class IntradayEngine:
         if self.config.alerts.discord_webhook_url:
             payload = {
                 "content": (
-                    f"🔴 **ENTRY SIGNAL — {alert.ticker} (SHORT)**\n"
+                    f"{emoji} **ENTRY SIGNAL — {alert.ticker} ({direction})**\n"
                     f"*{alert.setup} — {alert.message}*\n"
                     f"```\n{table}\n```\n"
                     f"**Exit:** {exit_display}\n"
@@ -391,7 +558,7 @@ class IntradayEngine:
                         "type": "header",
                         "text": {
                             "type": "plain_text",
-                            "text": f"🔴 ENTRY SIGNAL — {alert.ticker}",
+                            "text": f"{emoji} ENTRY SIGNAL — {alert.ticker}",
                             "emoji": True,
                         },
                     },
@@ -418,12 +585,16 @@ class IntradayEngine:
         if self.config.alerts.email_enabled:
             self.alert_mgr._send_email(
                 subject=(
-                    f"🔴 ENTRY — {alert.ticker} SHORT at ${alert.entry_price:.2f}"
+                    f"{emoji} ENTRY — {alert.ticker} {direction} at ${alert.entry_price:.2f}"
                     if alert.entry_price
-                    else f"🔴 ENTRY — {alert.ticker}"
+                    else f"{emoji} ENTRY — {alert.ticker}"
                 ),
                 html=self._build_entry_email(alert, table),
             )
+
+        # Persist for score_alerts.py (stream set by consolidator on ConsolidatedAlert)
+        stream = getattr(alert, "stream", None) or "emitted"
+        self.alert_mgr._log_alert(alert, stream=stream)
 
     def _dispatch_vix_alert(self, alert):
         """Send VIX regime alert — always full (these are rare and high-value)."""
@@ -626,6 +797,72 @@ class IntradayEngine:
 
         return tickers
 
+    @staticmethod
+    def _pct_change_from_closes(closes: np.ndarray, lookback: int = 5) -> Optional[float]:
+        if len(closes) <= lookback:
+            return None
+        base = closes[-lookback - 1]
+        if base <= 0:
+            return None
+        return float((closes[-1] - base) / base)
+
+    def _get_spy_pct_change_5d(self) -> Optional[float]:
+        if self._spy_pct_change_5d is not None:
+            return self._spy_pct_change_5d
+        try:
+            bars = self.client.get_daily_bars("SPY", days_back=15)
+            closes = np.array([b["c"] for b in bars], dtype=float)
+            self._spy_pct_change_5d = self._pct_change_from_closes(closes)
+        except Exception as e:
+            logger.debug(f"SPY 5-day return unavailable for Setup 8 gate: {e}")
+            self._spy_pct_change_5d = None
+        return self._spy_pct_change_5d
+
+    def _get_setup8_daily_features(self, ticker: str) -> dict[str, float | str | None]:
+        """Daily trend + relative strength context used by the Setup 8 gate."""
+        if ticker in self._setup8_daily_feature_cache:
+            return self._setup8_daily_feature_cache[ticker]
+
+        features: dict[str, float | str | None] = {
+            "ema_9_daily": None,
+            "daily_supertrend": None,
+            "pct_change_5d": None,
+            "spy_pct_change_5d": self._get_spy_pct_change_5d(),
+        }
+        try:
+            bars = self.client.get_daily_bars(ticker, days_back=35)
+            if len(bars) >= 15:
+                highs = np.array([b["h"] for b in bars], dtype=float)
+                lows = np.array([b["l"] for b in bars], dtype=float)
+                closes = np.array([b["c"] for b in bars], dtype=float)
+
+                ema_vals = ema(closes, 9)
+                if not np.isnan(ema_vals[-1]):
+                    features["ema_9_daily"] = float(ema_vals[-1])
+
+                st_cfg = self.config.runner_fade.supertrend
+                _, st_dir = supertrend(
+                    highs,
+                    lows,
+                    closes,
+                    period=st_cfg.period,
+                    multiplier=st_cfg.multiplier,
+                )
+                features["daily_supertrend"] = "short" if st_dir[-1] < 0 else "long"
+                features["pct_change_5d"] = self._pct_change_from_closes(closes)
+        except Exception as e:
+            logger.debug(f"{ticker}: daily Setup 8 gate features unavailable: {e}")
+
+        self._setup8_daily_feature_cache[ticker] = features
+        return features
+
+    def _attach_setup8_daily_features(self, alert: IntradayAlert) -> None:
+        features = self._get_setup8_daily_features(alert.ticker)
+        alert.ema_9_daily = features.get("ema_9_daily")  # type: ignore[assignment]
+        alert.daily_supertrend = features.get("daily_supertrend")  # type: ignore[assignment]
+        alert.pct_change_5d = features.get("pct_change_5d")  # type: ignore[assignment]
+        alert.spy_pct_change_5d = features.get("spy_pct_change_5d")  # type: ignore[assignment]
+
     def _get_daily_atr(self, ticker: str) -> Optional[float]:
         """Get daily ATR for a ticker (cached per session)."""
         if ticker in self._daily_atr_cache:
@@ -653,9 +890,12 @@ class IntradayEngine:
         self._session_date = today
         self._universe_poll_cycle = 0
         self._daily_atr_cache.clear()
+        self._setup8_daily_feature_cache.clear()
+        self._spy_pct_change_5d = None
         self._bar_counts.clear()
         # Phase 2
         self.orl_scanner.reset_session()
+        self.orh_long_scanner.reset_session()
         self.vix_monitor.reset_session()
         # Phase 3
         self.dead_cat_scanner.reset_session()
@@ -667,14 +907,17 @@ class IntradayEngine:
 
     def _build_entry_email(self, alert: IntradayAlert, table: str) -> str:
         """HTML email for entry signals."""
+        direction = str(getattr(alert, "direction", "SHORT")).upper()
+        emoji = "🟡" if direction == "LONG" else "🔴"
+        header_color = "#2e1a00" if direction == "LONG" else "#1a1a2e"
         exit_text = alert.exit_plan
         if alert.stop_was_widened and alert.floor_source:
             exit_text = f"{alert.exit_plan} — {alert.floor_source}"
         return f"""
         <div style="font-family:-apple-system,sans-serif;max-width:500px;margin:0 auto;">
-          <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-            <h2 style="margin:0;font-size:18px;">🔴 ENTRY SIGNAL</h2>
-            <h1 style="margin:4px 0 0;font-size:28px;color:#ff4444;">{alert.ticker} — SHORT</h1>
+          <div style="background:{header_color};color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
+            <h2 style="margin:0;font-size:18px;">{emoji} ENTRY SIGNAL</h2>
+            <h1 style="margin:4px 0 0;font-size:28px;color:#ff4444;">{alert.ticker} — {direction}</h1>
           </div>
           <div style="background:#16213e;color:#eee;padding:16px 20px;">
             <p style="margin:0 0 12px;color:#ffcc00;">{alert.message}</p>

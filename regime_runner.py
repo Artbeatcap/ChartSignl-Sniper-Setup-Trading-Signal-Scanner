@@ -62,8 +62,9 @@ def run_regime(config: ScannerConfig) -> Path:
     now_et = datetime.now(tz)
 
     client = PolygonClient(config.api)
-    bars = client.get_daily_bars("SPY", days_back=280)
-    if not bars or len(bars) < 210:
+    # ~200 trading sessions need ~420 calendar days (280 cal days ≈ 195 bars).
+    bars = client.get_daily_bars("SPY", days_back=450)
+    if not bars or len(bars) < 200:
         raise RuntimeError(f"Insufficient SPY daily bars: {len(bars or [])}")
 
     highs, lows, closes = _bars_to_arrays(bars)

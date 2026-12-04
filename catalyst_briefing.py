@@ -31,7 +31,7 @@ class CatalystBriefing:
     polygon_api_key: str
     fmp_api_key: str
     anthropic_api_key: str
-    model: str = "claude-3-5-sonnet-latest"
+    model: str = "claude-sonnet-4-6"
 
     def _call_claude(self, system: str, user: str, max_tokens: int = 256) -> Optional[str]:
         """

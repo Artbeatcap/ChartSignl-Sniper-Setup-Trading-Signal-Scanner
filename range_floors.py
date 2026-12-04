@@ -170,6 +170,12 @@ def compute_levels(
             f"R:R {rr:.2f} below minimum {config.min_rr_ratio:.1f} "
             f"(stop ${eff_stop_dist:.2f} vs target ${eff_target_dist:.2f})"
         )
+    elif rr > config.max_rr_ratio:
+        skip = True
+        skip_reason = (
+            f"R:R {rr:.2f} above maximum {config.max_rr_ratio:.1f} "
+            f"(target unrealistically far: stop ${eff_stop_dist:.2f} vs target ${eff_target_dist:.2f})"
+        )
 
     stop_was_widened = eff_stop_dist > raw_stop_dist or stop_was_capped
     target_was_widened = eff_target_dist > raw_target_dist

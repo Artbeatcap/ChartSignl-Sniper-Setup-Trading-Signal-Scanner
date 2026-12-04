@@ -1,0 +1,2 @@
+{"ts": "2026-05-26T02:42:52.316666+00:00", "ticker": "TST", "price": 13.5, "direction": "long", "daily_atr": null, "entry": 13.5, "raw_stop_dist": 3.72, "raw_target_dist": 3.72, "stop_capped": false, "capped_stop_dist": null, "eff_stop_dist": 3.72, "eff_target_dist": 3.72, "stop_source": "structural", "target_source": "structural", "rr": 1.0, "skipped": false, "skip_reason": null}
+{"ts": "", "ticker": "EXPENSIVE", "direction": "short", "entry": 194.5, "price_ceiling": 100.0, "skipped": true, "skip_reason": "price_tier_>=100"}

@@ -205,3 +205,21 @@ def is_bearish_candle(
     # Upper wick should be meaningful relative to body
     return upper_wick > body * 0.3 if body > 0 else upper_wick > 0
 
+
+def is_bullish_candle(
+    open_price: float,
+    high: float,
+    low: float,
+    close: float,
+) -> bool:
+    """
+    Bullish candle: green close with lower wick.
+    Setup 11 step 4: "pullback to 9 EMA -> bullish candle (lower wick + green close)"
+    """
+    if close <= open_price:
+        return False  # Not green
+    body = abs(close - open_price)
+    lower_wick = min(open_price, close) - low
+    # Lower wick should be meaningful relative to body
+    return lower_wick > body * 0.3 if body > 0 else lower_wick > 0
+

@@ -46,15 +46,23 @@ from conviction_score import (
 
 @dataclass
 class PipelineConfig:
-    """All tunable parameters live here. Start tight, loosen with evidence."""
+    """All tunable parameters live here. Start tight, loosen with evidence.
+
+    Post-audit defaults (2026-05): the 3-day sample hit ~51 alerts/day, far
+    more than any human can trade. Defaults below cut volume hard; the watch
+    channel still receives lower-grade material via grade-based routing.
+    """
 
     # Firing threshold (passed through to scorer)
-    fires_threshold: float = 0.60
+    fires_threshold: float = 0.75  # was 0.60 — only B/A/A+ make the live cut
 
     # Rolling hourly cap
-    max_alerts_per_hour: int = 5
+    max_alerts_per_hour: int = 3   # was 5
     hourly_window_minutes: int = 60
-    allow_a_plus_override: bool = True  # A+ alerts bypass hourly cap — protects highest-conviction pings
+    allow_a_plus_override: bool = True  # A+ alerts bypass hourly cap — but only up to max_alerts_per_day_total
+
+    # Per-day total cap (bounds A+ override)
+    max_alerts_per_day_total: int = 12
 
     # Per-ticker cooldown
     per_ticker_cooldown_minutes: int = 30
@@ -381,18 +389,25 @@ class AlertPipeline:
     ) -> list[Alert]:
         """
         Assume history already pruned. Admit alerts until cap hit.
-        With allow_a_plus_override, A+ alerts can exceed cap.
+        With allow_a_plus_override, A+ alerts can exceed cap, but only up to
+        max_alerts_per_day_total — the audit found the unbounded override
+        was a major driver of the 50+ alerts/day overload.
         """
         emitted: list[Alert] = []
         in_window = len(self._alert_history)
+        # Per-day total across all tickers
+        day_count = sum(s.alerts_today for s in self._ticker_states.values())
+        per_day_cap = self.config.max_alerts_per_day_total
 
         for alert in ranked_alerts:
+            day_at_cap = (day_count + len(emitted)) >= per_day_cap
+            if day_at_cap:
+                continue  # hard daily ceiling — even A+ stops here
             at_cap = (in_window + len(emitted)) >= self.config.max_alerts_per_hour
             if at_cap:
                 if self.config.allow_a_plus_override and alert.grade == "A+":
                     emitted.append(alert)
                     continue
-                # Otherwise suppressed
                 continue
             emitted.append(alert)
 

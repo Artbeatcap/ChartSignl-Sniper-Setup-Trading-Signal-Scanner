@@ -15,8 +15,9 @@ services:
       - DATA_DIR=/app/data
       - LOG_DIR=/app/logs
     volumes:
-      # Persist watchlist + alert logs across container restarts
-      - sniper-data:/app/data
+      # Persist scanner artifacts on host disk (shadow logs, watchlists)
+      - ./data:/app/data
+      # Keep log volume separate
       - sniper-logs:/app/logs
     healthcheck:
       # Functional sanity check: imports + config/env load
@@ -31,5 +32,4 @@ services:
         max-file: "3"
 
 volumes:
-  sniper-data:
   sniper-logs:

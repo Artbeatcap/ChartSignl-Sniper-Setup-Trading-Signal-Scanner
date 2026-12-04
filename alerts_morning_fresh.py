@@ -24,6 +24,23 @@ _DIR_EMOJI = {
 _CONF_EMOJI = {"HIGH": "🔥", "MEDIUM": "⚡", "LOW": "💡"}
 
 
+def _cluster_line(cluster: Dict[str, Any], ascii_only: bool = False) -> str:
+    if not cluster.get("cluster_active_today"):
+        return ""
+    tickers = ", ".join(cluster.get("cluster_tickers", []))
+    size = cluster.get("cluster_size", len(cluster.get("cluster_tickers", [])))
+    prefix = "Earnings Cluster Day Active" if ascii_only else "⚡ Earnings Cluster Day Active"
+    sep = "--" if ascii_only else "—"
+    return f"{prefix} {sep} {size} mega-cap reports: {tickers}"
+
+
+def _wall_lines(mover: PremktMover) -> List[str]:
+    lines = []
+    for reason in getattr(mover, "wall_reasons", []) or []:
+        lines.append(f"{'⚠ Wall':<18} {reason}")
+    return lines
+
+
 # ─── DISCORD ─────────────────────────────────────────────────────────
 
 def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
@@ -33,6 +50,7 @@ def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
     """
     movers: List[PremktMover] = result.get("movers", [])
     bias: Dict[str, Any] = result.get("market_bias", {})
+    cluster: Dict[str, Any] = result.get("earnings_cluster", {})
     scan_time: str = result.get("scan_time", "")
 
     payloads = []
@@ -56,6 +74,9 @@ def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
         f"UVXY  ${uvxy.get('pm_price',0):.2f} (VIX proxy)" if uvxy else "UVXY  — (VIX proxy)"
     )
 
+    cluster_line = _cluster_line(cluster)
+    cluster_desc = f"\n\n**{cluster_line}**" if cluster_line else ""
+
     if not movers:
         payloads.append({
             "embeds": [{
@@ -64,6 +85,7 @@ def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
                     f"```\n{spy_line}\n{qqq_line}\n{uvxy_line}\n```\n"
                     f"All significant premarket movers are already on tonight's watchlist, "
                     f"or no movers qualified above the gap/volume thresholds."
+                    f"{cluster_desc}"
                 ),
                 "color": regime_color,
                 "footer": {"text": scan_time},
@@ -77,6 +99,7 @@ def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
         "description": (
             f"**{regime}**\n"
             f"```\n{spy_line}\n{qqq_line}\n{uvxy_line}\n```"
+            f"{cluster_desc}"
         ),
         "color": regime_color,
         "footer": {"text": scan_time},
@@ -106,6 +129,7 @@ def build_discord_morning_fresh(result: Dict[str, Any]) -> List[dict]:
         rn = mover.near_round_number
         if rn:
             levels_lines.append(f"{'⚠ Near $' + str(int(rn)):<18} Round number wall")
+        levels_lines.extend(_wall_lines(mover))
         pm_vol_pct = mover.relative_pm_volume * 100
         levels_lines.append(f"{'PM Volume':<18} {mover.pm_volume:,}  ({pm_vol_pct:.0f}% of avg day)")
 
@@ -148,6 +172,7 @@ def build_slack_morning_fresh(result: Dict[str, Any]) -> dict:
     """
     movers: List[PremktMover] = result.get("movers", [])
     bias: Dict[str, Any] = result.get("market_bias", {})
+    cluster: Dict[str, Any] = result.get("earnings_cluster", {})
     scan_time: str = result.get("scan_time", "")
 
     spy = bias.get("SPY", {})
@@ -160,6 +185,11 @@ def build_slack_morning_fresh(result: Dict[str, Any]) -> dict:
     uvxy_line = (
         f"UVXY  ${uvxy.get('pm_price',0):.2f} (VIX proxy)" if uvxy else "UVXY  — (VIX proxy)"
     )
+
+    cluster_line = _cluster_line(cluster, ascii_only=True)
+    header_context = f"*{regime}*"
+    if cluster_line:
+        header_context += f"\n*{cluster_line}*"
 
     blocks = [
         {
@@ -174,7 +204,7 @@ def build_slack_morning_fresh(result: Dict[str, Any]) -> dict:
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"*{regime}*\n```{spy_line}\n{qqq_line}\n{uvxy_line}```"
+                "text": f"{header_context}\n```{spy_line}\n{qqq_line}\n{uvxy_line}```"
             }
         },
         {"type": "divider"},
@@ -207,6 +237,8 @@ def build_slack_morning_fresh(result: Dict[str, Any]) -> dict:
                 rows.append(row("Daily ATR", f"${mover.daily_atr:.2f}"))
             if mover.near_ath:
                 rows.append(row("⚠ NEAR ATH", f"${mover.all_time_high:.2f}"))
+            for reason in getattr(mover, "wall_reasons", []) or []:
+                rows.append(row("Wall", reason))
             pm_vol_pct = mover.relative_pm_volume * 100
             rows.append(row("PM Volume", f"{mover.pm_volume:,}  ({pm_vol_pct:.0f}% of avg day)"))
 
@@ -249,6 +281,7 @@ def build_console_morning_fresh(result: Dict[str, Any]) -> str:
     """Terminal output for local testing / log review (ASCII-safe for Windows consoles)."""
     movers: List[PremktMover] = result.get("movers", [])
     bias: Dict[str, Any] = result.get("market_bias", {})
+    cluster: Dict[str, Any] = result.get("earnings_cluster", {})
     scan_time: str = result.get("scan_time", "")
 
     lines = [
@@ -269,6 +302,11 @@ def build_console_morning_fresh(result: Dict[str, Any]) -> str:
         f"  SPY  {_dir_ascii(spy.get('direction','?'))} {spy.get('gap_pct',0):+.2f}%   ${spy.get('pm_price',0):.2f}" if spy else "  SPY  --",
         f"  QQQ  {_dir_ascii(qqq.get('direction','?'))} {qqq.get('gap_pct',0):+.2f}%   ${qqq.get('pm_price',0):.2f}" if qqq else "  QQQ  --",
         f"  UVXY  ${uvxy.get('pm_price',0):.2f} (VIX proxy)" if uvxy else "  UVXY  -- (VIX proxy)",
+    ]
+    cluster_line = _cluster_line(cluster, ascii_only=True)
+    if cluster_line:
+        lines.append(f"  {cluster_line}")
+    lines += [
         "",
         f"  {len(movers)} NEW MOVER(S) -- {scan_time}",
         "  " + "-" * 56,
@@ -298,6 +336,8 @@ def build_console_morning_fresh(result: Dict[str, Any]) -> str:
                 lines.append(f"     9 EMA: ${m.ema_9_pm:.2f}  {flag}")
             if m.daily_atr:
                 lines.append(f"     ATR: ${m.daily_atr:.2f}")
+            for reason in getattr(m, "wall_reasons", []) or []:
+                lines.append(f"     Wall: {reason}")
             lines.append(f"     Entry: {m.entry_note}")
             lines.append(f"     Exit:  {m.exit_note}")
             if m.warning:
