@@ -18,6 +18,8 @@ import json
 import logging
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
+
+from market_clock import now_et
 from pathlib import Path
 from typing import Optional
 
@@ -88,7 +90,7 @@ class ExhaustionGapScanner:
         Find gap-up runners using gainers + previous close and session open.
         """
         logger.info("═══ NIGHTLY SCAN: Exhaustion Gap Short ═══")
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         gainers = self.client.get_gainers(include_otc=False)
         logger.info(f"  → {len(gainers)} tickers from gainers endpoint")
@@ -116,7 +118,7 @@ class ExhaustionGapScanner:
         Build one ExhaustionGapCandidate from a Polygon snapshot/gainers row (day + prevDay).
         Returns None if thresholds are not met.
         """
-        today = scan_date or datetime.now().strftime("%Y-%m-%d")
+        today = scan_date or now_et().strftime("%Y-%m-%d")
         ticker = g.get("ticker", "")
         day_data = g.get("day", {})
         prev_day = g.get("prevDay", {})
@@ -195,7 +197,7 @@ class ExhaustionGapScanner:
 
     def _evaluate_premarket(self, candidate: dict) -> Optional[ExhaustionGapAlert]:
         ticker = candidate["ticker"]
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         bars = self.client.get_intraday_bars(ticker, minutes=self.gc.ema_timeframe_minutes, date=today, extended_hours=True)
         if not bars or len(bars) < self.gc.ema_period + 1:
@@ -281,7 +283,7 @@ class ExhaustionGapScanner:
         existing_tickers = {c.get("ticker") for c in existing}
 
         merged = list(existing)
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = now_et().strftime("%Y-%m-%d")
 
         for c in new_candidates:
             c_dict = asdict(c) if hasattr(c, "__dataclass_fields__") else c
@@ -306,7 +308,7 @@ class ExhaustionGapScanner:
             return []
         try:
             data = json.loads(self.watchlist_path.read_text())
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = now_et().strftime("%Y-%m-%d")
             max_days = 5
 
             active: list[dict] = []

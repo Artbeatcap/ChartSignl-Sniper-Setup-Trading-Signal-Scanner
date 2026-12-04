@@ -15,7 +15,9 @@ Two phases:
 import json
 import logging
 from dataclasses import dataclass, asdict
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
+
+from market_clock import now_et, today_et
 from pathlib import Path
 from typing import Optional
 
@@ -115,7 +117,7 @@ class EarningsBeatFadeScanner:
     def run_nightly_scan(self) -> list[EarningsBeatFadeCandidate]:
         """Find major abnormal-gap fade candidates (earnings reporters + news gappers)."""
         logger.info("═══ NIGHTLY SCAN: Major Abnormal Gap Fade ═══")
-        today = datetime.now().date()
+        today = now_et().date()
         start_date = (today - timedelta(days=self.bc.report_date_lookback_days)).strftime("%Y-%m-%d")
         end_date = today.strftime("%Y-%m-%d")
         scan_date = today.strftime("%Y-%m-%d")
@@ -345,7 +347,7 @@ class EarningsBeatFadeScanner:
         cluster_ctx = None
         if self.fmp is not None:
             try:
-                cluster_ctx = fetch_earnings_cluster_context(self.fmp, date.today())
+                cluster_ctx = fetch_earnings_cluster_context(self.fmp, today_et())
             except Exception as e:
                 logger.debug(f"Could not fetch earnings cluster context: {e}")
 
@@ -369,7 +371,7 @@ class EarningsBeatFadeScanner:
         cluster_ctx=None,
     ) -> Optional[EarningsBeatFadeAlert]:
         ticker = candidate["ticker"]
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
         prior_close = float(candidate.get("close_price", 0.0) or 0.0)
         daily_atr_val = candidate.get("daily_atr")
 
@@ -539,7 +541,7 @@ class EarningsBeatFadeScanner:
         existing_tickers = {c.get("ticker") for c in existing}
 
         merged = list(existing)
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = now_et().strftime("%Y-%m-%d")
 
         for c in new_candidates:
             c_dict = asdict(c) if hasattr(c, "__dataclass_fields__") else c
@@ -564,7 +566,7 @@ class EarningsBeatFadeScanner:
             return []
         try:
             data = json.loads(self.watchlist_path.read_text())
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = now_et().strftime("%Y-%m-%d")
             max_days = 5
 
             active: list[dict] = []

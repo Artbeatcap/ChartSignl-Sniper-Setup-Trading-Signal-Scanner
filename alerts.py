@@ -6,14 +6,14 @@ Designed to be dead simple so you actually read the alerts.
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from delivery import post_webhook
+from market_clock import fmt_et, now_et
 from pathlib import Path
 from typing import Any, Optional
 
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-import requests
 
 from config import AlertConfig
 
@@ -221,7 +221,7 @@ def format_alert_discord(alert) -> dict:
             "color": 0xFF0000,
             "fields": fields,
             "footer": {"text": "Setup Sniper | \"Be patient. Bread and butter.\""},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_et().isoformat(),
         }]
     }
 
@@ -336,7 +336,7 @@ def format_alert_email_html(alert) -> str:
 
       <div style="background:#1a1a2e;color:#666;padding:12px 20px;border-radius:0 0 8px 8px;font-size:12px;text-align:center;">
         "Be patient for setups like this. This is your bread and butter trades."<br>
-        Setup Sniper &mdash; {datetime.now().strftime('%Y-%m-%d %H:%M ET')}
+        Setup Sniper &mdash; {fmt_et(now_et())}
       </div>
     </div>
     """
@@ -378,7 +378,7 @@ def format_nightly_email_html(candidates: list) -> str:
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;">
       <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-        <h2 style="margin:0;font-size:18px;">📋 Runner Watchlist — {datetime.now().strftime('%Y-%m-%d')}</h2>
+        <h2 style="margin:0;font-size:18px;">📋 Runner Watchlist — {now_et().strftime('%Y-%m-%d')}</h2>
         <p style="margin:4px 0 0;color:#888;font-size:13px;">{len(candidates)} ticker(s) qualified. Morning check runs at 8:00 AM ET.</p>
       </div>
 
@@ -413,7 +413,7 @@ def format_nightly_summary_console(candidates: list) -> str:
     lines = [
         "",
         f"{CYAN}{BOLD}{'━' * 60}{RESET}",
-        f"{CYAN}{BOLD}  📋 RUNNER WATCHLIST — {datetime.now().strftime('%Y-%m-%d')}{RESET}",
+        f"{CYAN}{BOLD}  📋 RUNNER WATCHLIST — {now_et().strftime('%Y-%m-%d')}{RESET}",
         f"{CYAN}{BOLD}{'━' * 60}{RESET}",
         "",
         f"  {'Ticker':<8} {'Change':>8} {'RelVol':>8} {'Close':>8} {'High':>10} {'ATR':>8}",
@@ -528,7 +528,7 @@ class AlertManager:
         use_c = os.getenv("USE_CONSOLIDATOR", "false").lower() == "true"
         shadow = os.getenv("SHADOW_MODE", "false").lower() == "true"
         if self.consolidator and (use_c or shadow):
-            r = self.consolidator.process_batch(alerts, datetime.now())
+            r = self.consolidator.process_batch(alerts, now_et())
             if shadow:
                 self.consolidator.append_shadow(r.shadow_rows)
             if use_c:
@@ -551,30 +551,18 @@ class AlertManager:
         logger.info(f"[watch] {line}")
 
         if self.config.discord_watch_webhook_url:
-            try:
-                resp = requests.post(
-                    self.config.discord_watch_webhook_url,
-                    json={"content": f"```\n{line}\n```"},
-                    timeout=15,
-                )
-                if resp.status_code not in (200, 204):
-                    logger.warning(f"Discord watch webhook returned {resp.status_code}")
-            except Exception as e:
-                logger.error(f"Discord watch delivery failed: {e}")
+            post_webhook(
+                self.config.discord_watch_webhook_url,
+                {"content": f"```\n{line}\n```"},
+                "discord-watch",
+            )
 
         if self.config.slack_watch_webhook_url:
-            try:
-                resp = requests.post(
-                    self.config.slack_watch_webhook_url,
-                    json={"text": line},
-                    timeout=15,
-                )
-                if resp.status_code != 200:
-                    logger.warning(
-                        f"Slack watch webhook returned {resp.status_code}: {resp.text[:100]}"
-                    )
-            except Exception as e:
-                logger.error(f"Slack watch delivery failed: {e}")
+            post_webhook(
+                self.config.slack_watch_webhook_url,
+                {"text": line},
+                "slack-watch",
+            )
 
         self._log_alert(alert, stream="watch")
 
@@ -766,33 +754,11 @@ class AlertManager:
 
     def _send_discord(self, payload: dict):
         """POST to Discord webhook."""
-        try:
-            resp = requests.post(
-                self.config.discord_webhook_url,
-                json=payload,
-                timeout=15,
-            )
-            if resp.status_code not in (200, 204):
-                logger.warning(f"Discord webhook returned {resp.status_code}")
-            else:
-                logger.debug("Discord alert sent")
-        except Exception as e:
-            logger.error(f"Discord delivery failed: {e}")
+        post_webhook(self.config.discord_webhook_url, payload, "discord")
 
     def _send_slack(self, payload: dict):
         """POST to Slack incoming webhook."""
-        try:
-            resp = requests.post(
-                self.config.slack_webhook_url,
-                json=payload,
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                logger.warning(f"Slack webhook returned {resp.status_code}: {resp.text[:100]}")
-            else:
-                logger.debug("Slack alert sent")
-        except Exception as e:
-            logger.error(f"Slack delivery failed: {e}")
+        post_webhook(self.config.slack_webhook_url, payload, "slack")
 
     def _send_email(self, subject: str, html: str):
         """Send HTML email via SMTP (Gmail-friendly)."""
@@ -880,7 +846,7 @@ class AlertManager:
                 rr = round(abs(target_price - entry_price) / risk, 3)
 
         entry = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": now_et().isoformat(),
             "ticker": getattr(alert, "ticker", "UNKNOWN"),
             "setup": setup_name,
             "setup_id": setup_id_name,

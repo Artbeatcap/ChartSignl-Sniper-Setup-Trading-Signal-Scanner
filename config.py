@@ -443,7 +443,7 @@ class ScannerConfig:
     earnings_watchlist_file: str = ""
     earnings_beat_watchlist_file: str = ""
     exhaustion_watchlist_file: str = ""
-    timezone: str = "US/Eastern"
+    timezone: str = "America/New_York"
 
     def __post_init__(self):
         if not self.watchlist_file:

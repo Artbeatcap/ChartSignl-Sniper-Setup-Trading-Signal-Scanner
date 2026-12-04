@@ -2,9 +2,13 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install cron (for scheduled scans)
-RUN apt-get update && apt-get install -y --no-install-recommends cron && \
+# Install cron and Eastern time data. Cron reads /etc/localtime, not CRON_TZ.
+RUN apt-get update && apt-get install -y --no-install-recommends cron tzdata && \
+    ln -sfn /usr/share/zoneinfo/America/New_York /etc/localtime && \
+    echo America/New_York > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*
+
+ENV TZ=America/New_York
 
 # Dependencies
 COPY requirements.txt .

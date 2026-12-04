@@ -4,9 +4,15 @@ set -e
 # Create log directory
 mkdir -p /app/logs
 
+# Cron and every sourced job use Eastern time. Do not set CRON_TZ.
+export TZ=America/New_York
+ln -sfn /usr/share/zoneinfo/America/New_York /etc/localtime
+echo America/New_York > /etc/timezone
+
 # ─── CRITICAL: Cron doesn't inherit Docker env vars ───
 # Dump all env vars to a file that cron jobs source before running.
 printenv | grep -v "no_proxy" > /etc/environment
+grep -q '^TZ=' /etc/environment || echo 'TZ=America/New_York' >> /etc/environment
 
 # If first arg is "cron", start cron daemon in foreground
 if [ "$1" = "cron" ]; then

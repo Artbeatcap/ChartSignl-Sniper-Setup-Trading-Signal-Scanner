@@ -7,10 +7,10 @@ Simple JSON file-based storage. Upgrade to Redis/SQLite later if needed.
 import json
 import os
 import logging
-from datetime import datetime
 from typing import Optional
 
 from config import CONFIG
+from market_clock import now_et, prior_trading_day, today_et
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +27,8 @@ def save_watchlist(runners: list[dict]) -> None:
         close, high, low, open, atr, scan_date
     """
     payload = {
-        "scan_date": datetime.now().strftime("%Y-%m-%d"),
-        "scan_time": datetime.now().isoformat(),
+        "scan_date": today_et().isoformat(),
+        "scan_time": now_et().isoformat(),
         "count": len(runners),
         "runners": runners,
     }
@@ -55,11 +55,11 @@ def load_watchlist() -> Optional[dict]:
 
     # Staleness check — watchlist should be from yesterday's close
     scan_date = data.get("scan_date", "")
-    today = datetime.now().strftime("%Y-%m-%d")
-    yesterday = (datetime.now().replace(hour=0, minute=0, second=0) - __import__("datetime").timedelta(days=1)).strftime("%Y-%m-%d")
+    today = today_et().isoformat()
+    prior = prior_trading_day(today_et()).isoformat()
 
-    # Allow today (if re-running) or yesterday (normal flow)
-    if scan_date not in (today, yesterday):
+    # Allow today (if re-running after the close) or the prior session.
+    if scan_date not in (today, prior):
         logger.warning(f"Watchlist is stale (from {scan_date}). Skipping.")
         return None
 

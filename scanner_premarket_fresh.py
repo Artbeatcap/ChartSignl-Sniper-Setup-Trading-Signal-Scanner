@@ -24,7 +24,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -33,7 +33,15 @@ import requests
 from config import ScannerConfig
 from earnings_cluster import EarningsClusterContext, fetch_earnings_cluster_context
 from indicators import atr as atr_series, ema as ema_series
+from market_clock import clip_bars, fmt_et, now_et, today_et, to_et
 from polygon_client import redact_url
+from premarket_price import (
+    classify_open,
+    index_quote,
+    premarket_volume,
+    quote_fields,
+    resolve_premarket_price,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -328,22 +336,21 @@ class PremktFreshScanner:
                     logger.debug(f"  Skip {ticker} — already on nightly watchlist")
                     continue
 
-                day = t.get("day", {})
                 prev_day = t.get("prevDay", {})
 
-                pm_price = t.get("lastTrade", {}).get("p") or day.get("c") or 0
-                prev_close = prev_day.get("c") or 0
+                pm_price = resolve_premarket_price(t, now_et())
+                prev_close = float(prev_day.get("c") or 0)
 
-                if pm_price < MIN_PRICE or prev_close <= 0:
+                if pm_price is None or pm_price < MIN_PRICE or prev_close <= 0:
                     continue
 
                 gap_pct = (pm_price / prev_close - 1) * 100
-                pm_volume = day.get("v") or 0
+                pm_volume = premarket_volume(t)
 
                 if abs(gap_pct) < SIGNIFICANT_MOVE_PCT:
                     continue
 
-                if pm_volume < MIN_PM_VOLUME:
+                if pm_volume is None or pm_volume < MIN_PM_VOLUME:
                     continue
 
                 avg_vol = prev_day.get("v") or 0
@@ -355,8 +362,8 @@ class PremktFreshScanner:
                     pm_price=pm_price,
                     prev_close=prev_close,
                     gap_pct=gap_pct,
-                    pm_high=day.get("h") or pm_price,
-                    pm_low=day.get("l") or pm_price,
+                    pm_high=pm_price,
+                    pm_low=pm_price,
                     pm_volume=int(pm_volume),
                     avg_daily_volume=float(avg_vol),
                 ))
@@ -372,7 +379,7 @@ class PremktFreshScanner:
         from fmp_client import FmpClient
 
         fmp = FmpClient(self.cfg.fmp.api_key, self.cfg.fmp.timeout_seconds)
-        today = date.today()
+        today = today_et()
         start = (today - timedelta(days=1)).strftime("%Y-%m-%d")
         end = today.strftime("%Y-%m-%d")
         rows = fmp.get_earnings_rows_for_symbol(mover.ticker, start, end)
@@ -416,8 +423,8 @@ class PremktFreshScanner:
 
     def enrich_mover(self, mover: PremktMover) -> PremktMover:
         """Pull daily bars + premarket 5-min bars and compute indicators."""
-        today_str = date.today().strftime("%Y-%m-%d")
-        lookback = (date.today() - timedelta(days=370)).strftime("%Y-%m-%d")
+        today_str = today_et().strftime("%Y-%m-%d")
+        lookback = (today_et() - timedelta(days=370)).strftime("%Y-%m-%d")
 
         daily = self._get(
             f"/v2/aggs/ticker/{mover.ticker}/range/1/day/{lookback}/{today_str}",
@@ -449,8 +456,18 @@ class PremktFreshScanner:
         self._throttle()
 
         if pm_bars_data and pm_bars_data.get("resultsCount", 0) >= 3:
-            pm_bars = pm_bars_data["results"]
-            pm_closes = [b["c"] for b in pm_bars]
+            pm_bars = clip_bars(pm_bars_data["results"])
+            preopen = []
+            open_at = now_et().replace(hour=9, minute=30, second=0, microsecond=0)
+            for bar in pm_bars:
+                stamp = to_et(bar["t"]) if bar.get("t") else None
+                if stamp is not None and stamp < open_at:
+                    preopen.append(bar)
+            if preopen:
+                mover.pm_high = max(b["h"] for b in preopen)
+                mover.pm_low = min(b["l"] for b in preopen)
+                mover.pm_price = float(preopen[-1]["c"])
+            pm_closes = [b["c"] for b in (preopen or pm_bars)]
             if len(pm_closes) >= 9:
                 mover.ema_9_pm = _ema_last_scalar(pm_closes, 9)
             elif pm_closes:
@@ -522,7 +539,7 @@ class PremktFreshScanner:
                     warnings.append(
                         f"Cluster day active ({tickers}) - Setup 4 can move before 10:00"
                     )
-                if datetime.now().weekday() == 3:
+                if now_et().weekday() == 3:
                     warnings.append("Thursday gap-up seasonality amplifier")
 
         if mover.gap_pct <= DEAD_CAT_GAP_PCT:
@@ -633,76 +650,59 @@ class PremktFreshScanner:
         UVXY (1.5x short-term VIX futures ETF) is used as a tradable proxy for
         implied-vol / fear positioning in the same alert header.
         """
-        bias: Dict[str, Any] = {}
-
+        quotes: Dict[str, dict] = {}
+        raw: Dict[str, dict] = {}
+        now = now_et()
         for symbol in ["SPY", "QQQ", "UVXY"]:
             snap = self._snapshot_ticker(symbol)
             self._throttle()
+            ticker = (snap or {}).get("ticker") or {}
+            raw[symbol] = ticker
+            quotes[symbol] = index_quote(ticker, now)
+            if quotes[symbol]["pm_price"] is None and symbol in ("SPY", "QQQ"):
+                logger.error(
+                    "index price missing for %s fields=%s",
+                    symbol,
+                    quote_fields(ticker),
+                )
 
-            if not snap or "ticker" not in snap:
-                continue
-
-            t = snap["ticker"]
-            day = t.get("day", {})
-            prev = t.get("prevDay", {})
-            pm_price = t.get("lastTrade", {}).get("p") or day.get("c") or 0
-            prev_close = prev.get("c") or 0
-            gap = ((pm_price / prev_close - 1) * 100) if prev_close > 0 else 0
-
-            bias[symbol] = {
-                "pm_price": pm_price,
-                "prev_close": prev_close,
-                "gap_pct": gap,
-                "direction": "▲" if gap > 0 else "▼" if gap < 0 else "—",
-            }
-
-        spy_data = bias.get("SPY")
-        qqq_data = bias.get("QQQ")
-        uvxy_data = bias.get("UVXY")
-        if not spy_data or not qqq_data:
+        bias = classify_open(quotes["SPY"], quotes["QQQ"], quotes["UVXY"])
+        if bias.get("index_data_missing"):
             logger.error(
-                "CRITICAL: Market bias fetch returned empty. "
-                "spy_data=%s, qqq_data=%s, uvxy_data=%s",
-                bool(spy_data),
-                bool(qqq_data),
-                bool(uvxy_data),
+                "index data missing regime=%s spy=%s qqq=%s uvxy=%s",
+                bias.get("regime"),
+                quote_fields(raw.get("SPY")),
+                quote_fields(raw.get("QQQ")),
+                quote_fields(raw.get("UVXY")),
             )
-            webhook = self.cfg.alerts.discord_webhook_url
-            if webhook:
-                try:
-                    requests.post(
-                        webhook,
-                        json={
-                            "content": (
-                                "**SETUP SNIPER — market bias CRITICAL** — "
-                                "SPY/QQQ snapshot data missing on a scheduled run "
-                                f"(spy={bool(spy_data)} qqq={bool(qqq_data)} "
-                                f"uvxy={bool(uvxy_data)}). Check Polygon / API key / tier."
-                            )
-                        },
-                        timeout=5,
-                    )
-                except requests.RequestException as e:
-                    logger.error("Failed to send market-bias Discord alert: %s", e)
-
-        spy = bias.get("SPY", {})
-        uvxy = bias.get("UVXY", {})
-        uvxy_gap = float(uvxy.get("gap_pct", 0) or 0) if uvxy else 0.0
-
-        # UVXY gap > +5%: leveraged vol product ripping — treat like a VIX spike warning
-        if uvxy_gap > 5.0:
-            bias["regime"] = "VOLATILE OPEN"
-        elif spy:
-            if spy["gap_pct"] <= -1.5:
-                bias["regime"] = "BEARISH OPEN"
-            elif spy["gap_pct"] >= 1.5:
-                bias["regime"] = "BULLISH OPEN"
-            else:
-                bias["regime"] = "NEUTRAL OPEN"
-        else:
-            bias["regime"] = "UNKNOWN"
-
+        self._note_premarket_volume(raw.get("SPY") or {}, raw.get("QQQ") or {}, now)
         return bias
+
+    def _note_premarket_volume(self, spy: dict, qqq: dict, now) -> None:
+        """Compare min.av with the sum of today's premarket 1-minute volume for SPY and QQQ."""
+        for symbol, ticker in (("SPY", spy), ("QQQ", qqq)):
+            reported = premarket_volume(ticker)
+            today = now.date().isoformat()
+            try:
+                data = self._get(
+                    f"/v2/aggs/ticker/{symbol}/range/1/minute/{today}/{today}",
+                    {"adjusted": "true", "sort": "asc", "limit": 50000},
+                )
+            except Exception as exc:
+                logger.info("premarket volume check %s: aggs failed (%s)", symbol, type(exc).__name__)
+                continue
+            total = 0
+            open_at = now.replace(hour=9, minute=30, second=0, microsecond=0)
+            for bar in clip_bars((data or {}).get("results") or [], now):
+                stamp = to_et(bar["t"]) if bar.get("t") else None
+                if stamp is not None and stamp < open_at:
+                    total += int(bar.get("v") or 0)
+            logger.info(
+                "premarket volume check %s: min.av=%s summed_1m=%s",
+                symbol,
+                reported,
+                total,
+            )
 
     def fetch_earnings_cluster_context(self) -> EarningsClusterContext:
         """Load the pre-open mega-cap earnings cluster context, if FMP is configured."""
@@ -712,7 +712,7 @@ class PremktFreshScanner:
             from fmp_client import FmpClient
 
             fmp = FmpClient(self.cfg.fmp.api_key, self.cfg.fmp.timeout_seconds)
-            return fetch_earnings_cluster_context(fmp, date.today())
+            return fetch_earnings_cluster_context(fmp, today_et())
         except Exception as e:
             logger.warning("Could not load earnings cluster context: %s", e)
             return EarningsClusterContext(source="error")
@@ -779,5 +779,5 @@ class PremktFreshScanner:
             "movers": enriched,
             "market_bias": market_bias,
             "earnings_cluster": cluster_context.as_dict(),
-            "scan_time": datetime.now().strftime("%Y-%m-%d %H:%M ET"),
+            "scan_time": fmt_et(now_et()),
         }

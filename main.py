@@ -24,12 +24,25 @@ Environment:
 """
 from dotenv import load_dotenv
 load_dotenv()
+import argparse
 import json
 import os
 import sys
 import logging
-from datetime import datetime
 from typing import Optional
+
+from delivery import delivery_failed, post_webhook, set_dry_run
+from market_clock import (
+    SCHEDULES,
+    fmt_et,
+    is_full_holiday,
+    now_et,
+    parse_as_of,
+    refresh_holidays,
+    set_as_of,
+    today_et,
+    within_schedule,
+)
 
 from config import ScannerConfig
 from polygon_client import PolygonClient
@@ -156,7 +169,7 @@ def run_nightly(config: ScannerConfig):
     gap_scanner = ExhaustionGapScanner(config)
     gap_candidates = gap_scanner.run_nightly_scan()
 
-    scan_day = datetime.now().strftime("%Y-%m-%d")
+    scan_day = today_et().isoformat()
     existing_gap = {c.ticker for c in gap_candidates}
     extras: list = []
     for g in universe_builder.screen_exhaustion_candidates(min_change_pct=10.0):
@@ -298,13 +311,12 @@ def _load_phase1_excluded_tickers(config: ScannerConfig) -> list[str]:
     return list(tickers)
 
 
-def run_morning_fresh(config: ScannerConfig) -> None:
+def run_morning_fresh(config: ScannerConfig) -> int:
     """
     8:30 AM ET — Fresh premarket discovery scan.
     Finds new setups NOT on the nightly / Phase 1 watchlists.
     Runs independently alongside the existing 8:00/8:45 AM morning checks.
     """
-    import requests
     from scanner_premarket_fresh import PremktFreshScanner
     from alerts_morning_fresh import (
         build_discord_morning_fresh,
@@ -326,31 +338,20 @@ def run_morning_fresh(config: ScannerConfig) -> None:
 
     if config.alerts.discord_webhook_url:
         for payload in build_discord_morning_fresh(result):
-            try:
-                r = requests.post(
-                    config.alerts.discord_webhook_url,
-                    json=payload,
-                    timeout=5,
-                )
-                if r.status_code not in (200, 204):
-                    logger.warning(f"Discord returned {r.status_code}: {r.text[:100]}")
-            except Exception as e:
-                logger.error(f"Discord delivery failed: {e}")
+            post_webhook(config.alerts.discord_webhook_url, payload, "discord")
 
     if config.alerts.slack_webhook_url:
-        try:
-            r = requests.post(
-                config.alerts.slack_webhook_url,
-                json=build_slack_morning_fresh(result),
-                timeout=5,
-            )
-            if r.status_code not in (200, 204):
-                logger.warning(f"Slack returned {r.status_code}: {r.text[:100]}")
-        except Exception as e:
-            logger.error(f"Slack delivery failed: {e}")
+        post_webhook(
+            config.alerts.slack_webhook_url,
+            build_slack_morning_fresh(result),
+            "slack",
+        )
 
     movers = result.get("movers", [])
     logger.info(f"8:30 AM scan complete — {len(movers)} new mover(s) sent")
+    if result.get("market_bias", {}).get("index_data_missing"):
+        return 2
+    return 0
 
 
 def _fmt_latency(sec: Optional[float]) -> str:
@@ -483,14 +484,76 @@ def run_test(config: ScannerConfig):
     logger.info("\n  All tests passed. You're good to go.\n")
 
 
-def main():
-    print(BANNER)
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="main.py")
+    parser.add_argument(
+        "command",
+        choices=(
+            "nightly",
+            "morning",
+            "morning-fresh",
+            "intraday",
+            "catalyst-backfill",
+            "regime",
+            "full",
+            "test",
+        ),
+    )
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--as-of", dest="as_of", default=None)
+    parser.add_argument("--once", action="store_true")
+    return parser.parse_args(argv)
 
-    if len(sys.argv) < 2:
+
+def _fetch_upcoming_holidays(config: ScannerConfig):
+    client = PolygonClient(config.api)
+    return client._get("/v1/marketstatus/upcoming")
+
+
+def _post_schedule_drift(config: ScannerConfig, message: str) -> None:
+    url = os.getenv("SLACK_OPS_WEBHOOK_URL") or os.getenv("SLACK_WEBHOOK_URL") or config.alerts.slack_webhook_url
+    post_webhook(url, {"text": message}, "slack-ops")
+
+
+def _guard_schedule(command: str, config: ScannerConfig, force: bool) -> None:
+    """Holiday skip exits 0. A fire outside +/- 10 minutes exits 3 unless bypassed."""
+    if command not in SCHEDULES:
+        return
+    live = refresh_holidays(lambda: _fetch_upcoming_holidays(config))
+    if is_full_holiday(today_et(), live):
+        logger.info("market holiday, skipped")
+        sys.exit(0)
+    ok, drift = within_schedule(command)
+    if ok:
+        return
+    if force or os.getenv("SNIPER_ALLOW_OFF_SCHEDULE", "").strip() == "1":
+        logger.info("off-schedule bypass: %s", drift)
+        return
+    logger.error(drift)
+    _post_schedule_drift(config, drift)
+    sys.exit(3)
+
+
+def main(argv: list[str] | None = None) -> None:
+    print(BANNER)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
         print(__doc__)
         sys.exit(1)
 
-    command = sys.argv[1].lower()
+    try:
+        args = _parse_args(raw)
+    except SystemExit:
+        raise
+
+    command = args.command.lower()
+    if args.dry_run or os.getenv("SNIPER_DRY_RUN", "").strip().lower() in ("1", "true", "yes"):
+        set_dry_run(True)
+    if args.as_of:
+        set_as_of(parse_as_of(args.as_of))
+        args.force = True
+        logger.info("as-of %s implies --force", fmt_et(now_et()))
 
     try:
         config = ScannerConfig()
@@ -498,19 +561,19 @@ def main():
         logger.error(str(e))
         sys.exit(1)
 
-    now = datetime.now()
-    logger.info(f"Current time: {now.strftime('%Y-%m-%d %H:%M:%S ET')}")
+    logger.info("Current time: %s", fmt_et(now_et()))
+    _guard_schedule(command, config, args.force)
 
+    exit_code = 0
     if command == "nightly":
         run_nightly(config)
     elif command == "morning":
         run_morning(config)
     elif command == "morning-fresh":
-        run_morning_fresh(config)
+        exit_code = run_morning_fresh(config)
     elif command == "intraday":
         engine = _make_consolidating_intraday_engine(config)
-        single = "--once" in sys.argv
-        engine.run(single_cycle=single)
+        engine.run(single_cycle=args.once)
     elif command == "catalyst-backfill":
         run_catalyst_backfill(config)
     elif command == "full":
@@ -522,13 +585,11 @@ def main():
         run_regime(config)
     elif command == "test":
         run_test(config)
-    else:
-        print(f"Unknown command: {command}")
-        print(
-            "Valid commands: nightly, morning, morning-fresh, catalyst-backfill, "
-            "intraday, regime, full, test"
-        )
+
+    if delivery_failed():
         sys.exit(1)
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

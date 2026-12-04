@@ -22,6 +22,8 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+
+from market_clock import fmt_et, is_regular_hours, now_et, to_et
 from pathlib import Path
 from typing import Optional
 
@@ -446,15 +448,7 @@ class IntradayEngine:
             ts_ms = bar.get("t", 0)
             if ts_ms == 0:
                 continue
-            # Convert to datetime (UTC)
-            dt = datetime.utcfromtimestamp(ts_ms / 1000)
-
-            # 9:30 AM ET = 13:30 UTC (EDT) through 16:00 ET = 20:00 UTC
-            utc_market_open = 13 * 60 + 30   # 13:30 UTC = 9:30 ET (EDT)
-            utc_market_close = 20 * 60       # 20:00 UTC = 16:00 ET (EDT)
-            bar_utc_min = dt.hour * 60 + dt.minute
-
-            if utc_market_open <= bar_utc_min < utc_market_close:
+            if is_regular_hours(to_et(ts_ms)):
                 filtered.append(bar)
 
         return filtered
@@ -486,7 +480,7 @@ class IntradayEngine:
 
     def _send_stage_update(self, alert: IntradayAlert):
         """Send a short one-liner for stage progression."""
-        now = datetime.now().strftime("%H:%M")
+        now = now_et().strftime("%H:%M")
         line = f"⚡ {alert.ticker} — {alert.message}"
 
         logger.info(f"  {line}")
@@ -505,7 +499,7 @@ class IntradayEngine:
 
     def _send_entry_signal(self, alert: IntradayAlert):
         """Send full alert with levels table for entry signals."""
-        now = datetime.now().strftime("%H:%M")
+        now = now_et().strftime("%H:%M")
         direction = str(getattr(alert, "direction", "SHORT")).upper()
         emoji = "🟡" if direction == "LONG" else "🔴"
         exit_display = alert.exit_plan
@@ -753,7 +747,7 @@ class IntradayEngine:
                 <p style="margin:0;"><strong style="color:#ffcc00;">Confidence:</strong> {confidence}</p>
               </div>
               <div style="background:#1a1a2e;color:#666;padding:12px 20px;border-radius:0 0 8px 8px;font-size:12px;text-align:center;">
-                Setup Sniper — {datetime.now().strftime('%Y-%m-%d %H:%M ET')}
+                Setup Sniper — {fmt_et(now_et())}
               </div>
             </div>
             """
@@ -928,7 +922,7 @@ class IntradayEngine:
             <p style="margin:0;"><strong style="color:#ffcc00;">Confidence:</strong> {alert.confidence}</p>
           </div>
           <div style="background:#1a1a2e;color:#666;padding:12px 20px;border-radius:0 0 8px 8px;font-size:12px;text-align:center;">
-            Setup Sniper — {datetime.now().strftime('%Y-%m-%d %H:%M ET')}
+            Setup Sniper — {fmt_et(now_et())}
           </div>
         </div>
         """

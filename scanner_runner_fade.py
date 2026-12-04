@@ -20,6 +20,8 @@ This is your bread and butter trades."
 import json
 import logging
 from datetime import datetime, timedelta
+
+from market_clock import now_et, prior_trading_day, today_et
 from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import Optional
@@ -108,7 +110,7 @@ class RunnerFadeScanner:
         Returns list of qualified candidates.
         """
         logger.info("═══ NIGHTLY SCAN: Prior Day Runner Fade ═══")
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         # Step 1: Get today's top gainers
         logger.info("Fetching gainers snapshot...")
@@ -172,7 +174,7 @@ class RunnerFadeScanner:
         fast-filter dicts — e.g. from UniverseBuilder.screen_runners().
         Does not save the watchlist.
         """
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
         return self._deep_validate_runner_candidates(fast_candidates, today)
 
     def _deep_validate_runner_candidates(
@@ -283,7 +285,7 @@ class RunnerFadeScanner:
         """
         ticker = candidate["ticker"]
         yesterday_high = candidate["yesterday_high"]
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         # Fetch 5-min bars (includes premarket via extended hours)
         bars = self.client.get_intraday_bars(ticker, minutes=5, date=today, extended_hours=True)
@@ -429,8 +431,8 @@ class RunnerFadeScanner:
             # Validate it's from today or yesterday (not stale)
             if data:
                 scan_date = data[0].get("scan_date", "")
-                today = datetime.now().strftime("%Y-%m-%d")
-                yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+                today = today_et().isoformat()
+                yesterday = prior_trading_day(today_et()).isoformat()
                 if scan_date not in (today, yesterday):
                     logger.warning(f"Watchlist is stale (from {scan_date}). Run nightly scan again.")
                     return []
