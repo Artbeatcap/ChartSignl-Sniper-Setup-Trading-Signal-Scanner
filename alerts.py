@@ -342,59 +342,229 @@ def format_alert_email_html(alert) -> str:
     """
 
 
-def format_nightly_email_html(candidates: list) -> str:
-    """HTML email for the nightly watchlist summary."""
+# One spec for Slack, Discord, email, and the console. "Change" is not a header:
+# each kind names the measure its percent column actually is.
+_NIGHTLY_COL_W = 8
+_NIGHTLY_MISSING = "\u2014"
+_NIGHTLY_MORNING = "Morning check at 8:00 AM ET."
+
+# columns: (header, field, style). field "display_close" prefers last_close on beat_fade.
+NIGHTLY_SPECS: dict[str, dict[str, Any]] = {
+    "runner_fade": {
+        "title": "Runner Fade Watchlist",
+        "definition": "Day Chg = today's close vs prior close.",
+        "columns": (
+            ("Ticker", "ticker", "ticker"),
+            ("Day Chg", "pct_change", "pct"),
+            ("RelVol", "relative_vol", "rvol"),
+            ("Close", "close_price", "price"),
+            ("ATR", "daily_atr", "price"),
+        ),
+    },
+    "exhaustion_gap": {
+        "title": "Exhaustion Gap Watchlist",
+        "definition": "Gap = today's open vs prior close.",
+        "columns": (
+            ("Ticker", "ticker", "ticker"),
+            ("Gap", "gap_pct", "pct"),
+            ("RelVol", "relative_vol", "rvol"),
+            ("Close", "close_price", "price"),
+            ("ATR", "daily_atr", "price"),
+        ),
+    },
+    "beat_fade": {
+        "title": "Abnormal Gap Fade Watchlist",
+        "definition": "Gap = today's open vs prior close. Move/ATR = today's move in daily ATRs.",
+        "columns": (
+            ("Ticker", "ticker", "ticker"),
+            ("Gap", "gap_pct", "pct"),
+            ("Move/ATR", "move_atr_multiple", "multiple"),
+            ("Close", "display_close", "price"),
+            ("ATR", "daily_atr", "price"),
+        ),
+    },
+    "earnings_miss": {
+        "title": "Earnings Miss Watchlist",
+        "definition": "EPS Surp and Rev Surp = reported vs estimate.",
+        "columns": (
+            ("Ticker", "ticker", "ticker"),
+            ("EPS Surp", "eps_surprise_percent", "pct"),
+            ("Rev Surp", "revenue_surprise_percent", "pct"),
+            ("Close", "close_price", "price"),
+            ("ATR", "daily_atr", "price"),
+        ),
+    },
+    "generic": {
+        "title": "Watchlist",
+        "definition": "",
+        "columns": (
+            ("Ticker", "ticker", "ticker"),
+            ("Move", "move", "pct"),
+            ("Close", "close_price", "price"),
+            ("ATR", "daily_atr", "price"),
+        ),
+    },
+}
+
+_NIGHTLY_KIND_BY_CLASS = {
+    "RunnerCandidate": "runner_fade",
+    "EarningsMissCandidate": "earnings_miss",
+    "ExhaustionGapCandidate": "exhaustion_gap",
+    "EarningsBeatFadeCandidate": "beat_fade",
+}
+
+
+def resolve_nightly_kind(candidates: list, kind: Optional[str]) -> str:
+    """Use an explicit kind, else the candidate class. Unknown input becomes generic."""
+    if kind == "generic":
+        return "generic"
+    if kind in NIGHTLY_SPECS:
+        return kind
+    if kind is not None:
+        logger.warning(
+            "Unknown nightly watchlist kind %r; using a generic Move table", kind
+        )
+        return "generic"
+    names = {type(c).__name__ for c in candidates}
+    if len(names) == 1:
+        inferred = _NIGHTLY_KIND_BY_CLASS.get(next(iter(names)))
+        if inferred:
+            return inferred
+    logger.warning(
+        "Could not infer nightly watchlist kind from %s; using a generic Move table",
+        ", ".join(sorted(names)) or "empty list",
+    )
+    return "generic"
+
+
+def _nightly_spec(kind: str) -> dict[str, Any]:
+    return NIGHTLY_SPECS.get(kind) or NIGHTLY_SPECS["generic"]
+
+
+def nightly_heading(kind: str, count: int) -> str:
+    return f"{_nightly_spec(kind)['title']} \u2014 {count} ticker(s)"
+
+
+def nightly_context(kind: str) -> str:
+    definition = _nightly_spec(kind)["definition"]
+    if definition:
+        return f"{definition}\n{_NIGHTLY_MORNING}"
+    return _NIGHTLY_MORNING
+
+
+def nightly_email_subject(kind: str, candidates: list) -> str:
+    title = _nightly_spec(kind)["title"]
     if not candidates:
-        return "<p>No runners found today. Clean slate for tomorrow.</p>"
+        if kind == "runner_fade":
+            return f"\U0001f4cb {title} \u2014 No runners today"
+        return f"\U0001f4cb {title}"
+    tickers = ", ".join(str(_nightly_lookup(c, "ticker") or "?") for c in candidates)
+    return f"\U0001f4cb {title} \u2014 {len(candidates)}: {tickers}"
 
-    rows = ""
-    for c in candidates:
-        ticker = getattr(c, "ticker", "?")
-        pct = getattr(c, "pct_change", getattr(c, "gap_pct", 0))
-        rvol = getattr(c, "relative_vol", getattr(c, "volume_ratio", 0))
-        close = getattr(c, "close_price", 0)
-        high = getattr(c, "yesterday_high", getattr(c, "close_price", 0))
-        atr_v = getattr(c, "daily_atr", None)
-        atr_str = f"${atr_v:.2f}" if atr_v else "—"
-        catalyst = getattr(c, "catalyst", "")
 
-        rows += f"""
-        <tr style="border-bottom:1px solid #2a2a3e;">
-          <td style="padding:8px 12px;font-weight:700;color:#00ff88;">{ticker}</td>
-          <td style="padding:8px 12px;text-align:right;">+{pct:.1f}%</td>
-          <td style="padding:8px 12px;text-align:right;">{rvol:.1f}x</td>
-          <td style="padding:8px 12px;text-align:right;">${close:.2f}</td>
-          <td style="padding:8px 12px;text-align:right;">${high:.2f}</td>
-          <td style="padding:8px 12px;text-align:right;">{atr_str}</td>
-        </tr>"""
-        if catalyst:
-            rows += f"""
-        <tr>
-          <td colspan="6" style="padding:4px 12px 10px 12px;color:#aaa;font-size:12px;">
-            📰 {catalyst}
-          </td>
-        </tr>"""
+def _nightly_lookup(candidate: Any, field: str) -> Any:
+    if isinstance(candidate, dict):
+        return candidate.get(field)
+    return getattr(candidate, field, None)
 
+
+def _nightly_value(candidate: Any, kind: str, field: str) -> Any:
+    """Missing attributes stay None so they render as an em dash, not zero."""
+    if field == "display_close":
+        if kind == "beat_fade":
+            last = _nightly_lookup(candidate, "last_close")
+            if last is not None:
+                return last
+        return _nightly_lookup(candidate, "close_price")
+    if field == "move":
+        pct = _nightly_lookup(candidate, "pct_change")
+        if pct is not None:
+            return pct
+        return _nightly_lookup(candidate, "gap_pct")
+    return _nightly_lookup(candidate, field)
+
+
+def _nightly_token(value: Any, style: str) -> str:
+    if style != "ticker" and value is None:
+        return _NIGHTLY_MISSING
+    if style == "ticker":
+        return str(value) if value not in (None, "") else "?"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return _NIGHTLY_MISSING
+    if style == "pct":
+        return f"{number:+.1f}%"
+    if style in {"rvol", "multiple"}:
+        return f"{number:.1f}x"
+    if style == "price":
+        return f"${number:.2f}"
+    return _NIGHTLY_MISSING
+
+
+def _nightly_cell(token: str, style: str) -> str:
+    if style == "ticker":
+        return f"{token:<{_NIGHTLY_COL_W}}"
+    return f"{token:>{_NIGHTLY_COL_W}}"
+
+
+def render_nightly_table(candidates: list, kind: str) -> str:
+    """Monospace table shared by Slack, Discord, and the console. Width stays near 44."""
+    columns = _nightly_spec(kind)["columns"]
+    header = " ".join(_nightly_cell(label, style) for label, _field, style in columns)
+    rule = "\u2500" * len(header)
+    rows = []
+    for candidate in candidates:
+        cells = []
+        for _label, field, style in columns:
+            token = _nightly_token(_nightly_value(candidate, kind, field), style)
+            cells.append(_nightly_cell(token, style))
+        rows.append(" ".join(cells))
+    return "\n".join([header, rule, *rows])
+
+
+def format_nightly_email_html(candidates: list, kind: Optional[str] = None) -> str:
+    """HTML email for one nightly watchlist. Same columns as Slack."""
+    kind = resolve_nightly_kind(candidates, kind)
+    if not candidates:
+        if kind == "runner_fade":
+            return "<p>No runners today.</p>"
+        return "<p>No tickers today.</p>"
+
+    spec = _nightly_spec(kind)
+    columns = spec["columns"]
+    head = ""
+    for label, _field, style in columns:
+        align = "left" if style == "ticker" else "right"
+        head += f'<th style="padding:8px 12px;text-align:{align};">{label}</th>'
+
+    body = ""
+    for candidate in candidates:
+        body += '<tr style="border-bottom:1px solid #2a2a3e;">'
+        for _label, field, style in columns:
+            token = _nightly_token(_nightly_value(candidate, kind, field), style)
+            if style == "ticker":
+                body += (
+                    f'<td style="padding:8px 12px;font-weight:700;color:#00ff88;">{token}</td>'
+                )
+            else:
+                body += f'<td style="padding:8px 12px;text-align:right;">{token}</td>'
+        body += "</tr>"
+
+    heading = nightly_heading(kind, len(candidates))
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;">
       <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-        <h2 style="margin:0;font-size:18px;">📋 Runner Watchlist — {now_et().strftime('%Y-%m-%d')}</h2>
-        <p style="margin:4px 0 0;color:#888;font-size:13px;">{len(candidates)} ticker(s) qualified. Morning check runs at 8:00 AM ET.</p>
+        <h2 style="margin:0;font-size:18px;">\U0001f4cb {heading}</h2>
+        <p style="margin:4px 0 0;color:#888;font-size:13px;">{nightly_context(kind).replace(chr(10), "<br>")}</p>
       </div>
 
       <div style="background:#16213e;color:#eee;padding:0;">
         <table style="width:100%;border-collapse:collapse;font-size:13px;">
           <thead>
-            <tr style="background:#0f3460;">
-              <th style="padding:8px 12px;text-align:left;">Ticker</th>
-              <th style="padding:8px 12px;text-align:right;">Change</th>
-              <th style="padding:8px 12px;text-align:right;">Rel Vol</th>
-              <th style="padding:8px 12px;text-align:right;">Close</th>
-              <th style="padding:8px 12px;text-align:right;">High</th>
-              <th style="padding:8px 12px;text-align:right;">ATR</th>
-            </tr>
+            <tr style="background:#0f3460;">{head}</tr>
           </thead>
-          <tbody>{rows}</tbody>
+          <tbody>{body}</tbody>
         </table>
       </div>
 
@@ -405,47 +575,38 @@ def format_nightly_email_html(candidates: list) -> str:
     """
 
 
-def format_nightly_summary_console(candidates: list) -> str:
-    """Format the nightly scan results for terminal display."""
+def format_nightly_summary_console(candidates: list, kind: Optional[str] = None) -> str:
+    """Terminal nightly table. Same title and columns as Slack."""
+    kind = resolve_nightly_kind(candidates, kind)
+    heading = nightly_heading(kind, len(candidates))
+    bar = f"{CYAN}{BOLD}{'━' * 60}{RESET}"
     if not candidates:
-        return f"\n{DIM}  No runners found today.{RESET}\n"
+        note = "No runners today." if kind == "runner_fade" else "No tickers today."
+        return "\n".join([
+            "",
+            bar,
+            f"{CYAN}{BOLD}  \U0001f4cb {heading}{RESET}",
+            bar,
+            "",
+            f"  {DIM}{note}{RESET}",
+            "",
+        ])
 
+    table = "\n".join(f"  {line}" for line in render_nightly_table(candidates, kind).splitlines())
+    definition = _nightly_spec(kind)["definition"]
     lines = [
         "",
-        f"{CYAN}{BOLD}{'━' * 60}{RESET}",
-        f"{CYAN}{BOLD}  📋 RUNNER WATCHLIST — {now_et().strftime('%Y-%m-%d')}{RESET}",
-        f"{CYAN}{BOLD}{'━' * 60}{RESET}",
+        bar,
+        f"{CYAN}{BOLD}  \U0001f4cb {heading}{RESET}",
+        bar,
         "",
-        f"  {'Ticker':<8} {'Change':>8} {'RelVol':>8} {'Close':>8} {'High':>10} {'ATR':>8}",
-        f"  {'─' * 52}",
+        table,
+        "",
     ]
-    for c in candidates:
-        ticker = getattr(c, "ticker", "?")
-        pct = getattr(c, "pct_change", getattr(c, "gap_pct", 0))
-        rvol = getattr(c, "relative_vol", getattr(c, "volume_ratio", 0))
-        close = getattr(c, "close_price", 0)
-        high = getattr(c, "yesterday_high", getattr(c, "close_price", 0))
-        atr_v = getattr(c, "daily_atr", None)
-        atr_str = f"${atr_v:.2f}" if atr_v else "N/A"
-        catalyst = getattr(c, "catalyst", "")
-
-        lines.append(
-            f"  {GREEN}{BOLD}{ticker:<8}{RESET} "
-            f"{pct:>+7.1f}% "
-            f"{rvol:>7.1f}x "
-            f"${close:>7.2f} "
-            f"${high:>9.2f} "
-            f"{atr_str:>8}"
-        )
-        if catalyst:
-            lines.append(f"    {DIM}📰 {catalyst}{RESET}")
-
-    lines.extend([
-        "",
-        f"  {DIM}Morning check will evaluate these at 8:00 AM ET{RESET}",
-        f"{CYAN}{BOLD}{'━' * 60}{RESET}",
-        "",
-    ])
+    if definition:
+        lines.append(f"  {DIM}{definition}{RESET}")
+    lines.append(f"  {DIM}{_NIGHTLY_MORNING}{RESET}")
+    lines.extend([bar, ""])
     return "\n".join(lines)
 
 
@@ -661,69 +822,19 @@ class AlertManager:
 
         self._log_alert(alert, stream="emitted")
 
-    def send_nightly_summary(self, candidates: list):
-        """Send the nightly scan summary."""
-        # Optionally attach catalyst context per candidate before formatting
+    def send_nightly_summary(self, candidates: list, kind: Optional[str] = None):
+        """Send one nightly watchlist. ``kind`` selects the title and column meanings."""
         self.enrich_candidates(candidates)
+        kind = resolve_nightly_kind(candidates, kind)
         if self.config.console_output:
-            print(format_nightly_summary_console(candidates))
+            print(format_nightly_summary_console(candidates, kind))
 
-        # Build shared table for Discord and Slack
-        table = ""
-        if candidates:
-            tickers_str = ", ".join(getattr(c, "ticker", "?") for c in candidates)
-            header = f"{'Ticker':<8} {'Change':>8} {'RelVol':>8} {'Close':>8} {'ATR':>8}"
-            separator = "─" * 44
-            rows = []
-            for c in candidates:
-                ticker = getattr(c, "ticker", "?")
-                pct = getattr(c, "pct_change", getattr(c, "gap_pct", 0))
-                rvol = getattr(c, "relative_vol", getattr(c, "volume_ratio", 0))
-                close = getattr(c, "close_price", 0)
-                atr_v = getattr(c, "daily_atr", None)
-                atr_str = f"${atr_v:.2f}" if atr_v else "  N/A"
-                rows.append(f"{ticker:<8} {pct:>+7.1f}% {rvol:>7.1f}x ${close:>7.2f} {atr_str:>8}")
-            table = f"{header}\n{separator}\n" + "\n".join(rows)
-
-        if self.config.discord_webhook_url and candidates:
-            payload = {
-                "content": f"📋 **Watchlist — {len(candidates)} ticker(s)**\n```\n{table}\n```\nMorning check at 8:00 AM ET."
-            }
-            self._send_discord(payload)
-
-        if self.config.slack_webhook_url:
-            if candidates:
-                self._send_slack(
-                    {
-                        "blocks": [
-                            {
-                                "type": "header",
-                                "text": {
-                                    "type": "plain_text",
-                                    "text": f"📋 Watchlist — {len(candidates)} ticker(s)",
-                                    "emoji": True,
-                                },
-                            },
-                            {
-                                "type": "section",
-                                "text": {
-                                    "type": "mrkdwn",
-                                    "text": f"```\n{table}\n```",
-                                },
-                            },
-                            {
-                                "type": "context",
-                                "elements": [
-                                    {
-                                        "type": "mrkdwn",
-                                        "text": "Morning check at 8:00 AM ET.",
-                                    }
-                                ],
-                            },
-                        ]
-                    }
-                )
-            else:
+        if not candidates:
+            # Only the runner table is posted when empty. The other three are skipped
+            # by the caller, and must not borrow the "No runners today" line.
+            if kind != "runner_fade":
+                return
+            if self.config.slack_webhook_url:
                 self._send_slack(
                     {
                         "blocks": [
@@ -731,23 +842,56 @@ class AlertManager:
                                 "type": "section",
                                 "text": {
                                     "type": "mrkdwn",
-                                    "text": "📋 *Watchlist* — No runners today.",
+                                    "text": "\U0001f4cb *Runner Fade Watchlist* \u2014 No runners today.",
                                 },
                             }
                         ]
                     }
                 )
+            if self.config.email_enabled:
+                self._send_email(
+                    subject=nightly_email_subject(kind, candidates),
+                    html=format_nightly_email_html(candidates, kind),
+                )
+            return
+
+        table = render_nightly_table(candidates, kind)
+        heading = nightly_heading(kind, len(candidates))
+        context = nightly_context(kind)
+
+        if self.config.discord_webhook_url:
+            self._send_discord(
+                {"content": f"\U0001f4cb **{heading}**\n```\n{table}\n```\n{context}"}
+            )
+
+        if self.config.slack_webhook_url:
+            self._send_slack(
+                {
+                    "blocks": [
+                        {
+                            "type": "header",
+                            "text": {
+                                "type": "plain_text",
+                                "text": heading,
+                                "emoji": True,
+                            },
+                        },
+                        {
+                            "type": "section",
+                            "text": {"type": "mrkdwn", "text": f"```\n{table}\n```"},
+                        },
+                        {
+                            "type": "context",
+                            "elements": [{"type": "mrkdwn", "text": context}],
+                        },
+                    ]
+                }
+            )
 
         if self.config.email_enabled:
-            count = len(candidates)
-            if candidates:
-                tickers = ", ".join(getattr(c, "ticker", "?") for c in candidates)
-                subject = f"📋 Watchlist — {count} runner(s): {tickers}"
-            else:
-                subject = "📋 Watchlist — No runners today"
             self._send_email(
-                subject=subject,
-                html=format_nightly_email_html(candidates),
+                subject=nightly_email_subject(kind, candidates),
+                html=format_nightly_email_html(candidates, kind),
             )
 
     # ─── Discord ──────────────────────────────────────────────────────
