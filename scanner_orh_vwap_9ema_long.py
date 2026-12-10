@@ -1,0 +1,319 @@
+"""
+Setup 11: ORH + VWAP Hold + 9 EMA - Intraday State Machine
+
+Stage progression (per ticker):
+  Stage 0: WAITING         - Collecting opening range (09:30-09:45)
+  Stage 1: ORH_BREAK       - Price closed above ORH
+  Stage 2: TREND_CONFIRMED - 9 EMA > VWAP AND 9 EMA sloping up
+  Stage 3: SETUP_ACTIVE    - Watching for VWAP hold or EMA tap
+  Stage 4: ENTRY_SIGNAL    - Hold confirmed -> FIRE ALERT
+
+  INVALIDATED              - Price lost both 9 EMA AND VWAP -> dead
+
+Each ticker is tracked independently. State resets each session.
+"""
+import logging
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Optional
+
+import numpy as np
+
+from config import RangeConfig
+from indicators import ema, ema_slope, is_bullish_candle, opening_range, vwap
+from range_floors import compute_levels, log_floor_decision
+
+logger = logging.getLogger(__name__)
+
+
+class Stage(Enum):
+    WAITING = 0
+    ORH_BREAK = 1
+    TREND_CONFIRMED = 2
+    SETUP_ACTIVE = 3
+    ENTRY_SIGNAL = 4
+    INVALIDATED = -1
+
+
+@dataclass
+class TickerState:
+    """Tracks a single ticker's progression through Setup 11 stages."""
+
+    ticker: str
+    stage: Stage = Stage.WAITING
+    orh: float = 0.0
+    orl: float = 0.0
+    entry_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    target_1r: Optional[float] = None
+    daily_atr: Optional[float] = None
+    last_alert_stage: Optional[Stage] = None
+    stop_was_widened: bool = False
+    floor_source: str = ""
+
+    opens: list = field(default_factory=list)
+    highs: list = field(default_factory=list)
+    lows: list = field(default_factory=list)
+    closes: list = field(default_factory=list)
+    volumes: list = field(default_factory=list)
+
+
+@dataclass
+class IntradayLongAlert:
+    """Alert output from Setup 11."""
+
+    ticker: str
+    setup: str = "ORH + VWAP + 9EMA"
+    direction: str = "LONG"
+    stage: str = ""
+    stage_number: int = 0
+    message: str = ""
+    orl: float = 0.0
+    orh: float = 0.0
+    current_price: float = 0.0
+    ema_9: float = 0.0
+    vwap_level: float = 0.0
+    ema_slope_val: float = 0.0
+    daily_atr: Optional[float] = None
+    entry_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    target_1r: Optional[float] = None
+    exit_plan: str = ""
+    confidence: str = ""
+    stop_was_widened: bool = False
+    floor_source: str = ""
+    ema_9_daily: Optional[float] = None
+    daily_supertrend: Optional[str] = None
+    pct_change_5d: Optional[float] = None
+    spy_pct_change_5d: Optional[float] = None
+
+
+class OrhVwapLongScanner:
+    """
+    Setup 11 state machine. Call `process_bar()` for each new 5-min bar.
+    Returns an alert if the ticker advanced to a new stage.
+    """
+
+    def __init__(
+        self,
+        opening_range_bars: int = 3,
+        ema_period: int = 9,
+        slope_lookback: int = 3,
+        range_config: Optional[RangeConfig] = None,
+    ):
+        self.opening_range_bars = opening_range_bars
+        self.ema_period = ema_period
+        self.slope_lookback = slope_lookback
+        self.range_config = range_config or RangeConfig()
+        self.states: dict[str, TickerState] = {}
+
+    def reset_session(self):
+        """Call at start of each trading day."""
+        self.states.clear()
+        logger.info("Setup 11: Session state reset")
+
+    def process_bar(
+        self,
+        ticker: str,
+        open_price: float,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+        daily_atr_value: Optional[float] = None,
+    ) -> Optional[IntradayLongAlert]:
+        """Feed a new 5-min bar. Returns an alert if stage advanced."""
+        if ticker not in self.states:
+            self.states[ticker] = TickerState(ticker=ticker)
+        state = self.states[ticker]
+
+        if daily_atr_value:
+            state.daily_atr = daily_atr_value
+
+        state.opens.append(open_price)
+        state.highs.append(high)
+        state.lows.append(low)
+        state.closes.append(close)
+        state.volumes.append(volume)
+
+        bar_count = len(state.closes)
+
+        if state.stage in {Stage.INVALIDATED, Stage.ENTRY_SIGNAL}:
+            return None
+
+        closes_arr = np.array(state.closes, dtype=float)
+        highs_arr = np.array(state.highs, dtype=float)
+        lows_arr = np.array(state.lows, dtype=float)
+        volumes_arr = np.array(state.volumes, dtype=float)
+
+        if state.stage == Stage.WAITING:
+            if bar_count >= self.opening_range_bars:
+                state.orh, state.orl = opening_range(highs_arr, lows_arr, self.opening_range_bars)
+                logger.debug(f"  {ticker}: Opening range set - ORH ${state.orh:.2f}, ORL ${state.orl:.2f}")
+
+                if close > state.orh:
+                    state.stage = Stage.ORH_BREAK
+                    return self._build_alert(state, closes_arr, highs_arr, lows_arr, volumes_arr)
+            return None
+
+        if bar_count >= self.ema_period:
+            ema_9 = ema(closes_arr, self.ema_period)
+            vwap_vals = vwap(highs_arr, lows_arr, closes_arr, volumes_arr)
+            ema_val = ema_9[-1]
+            vwap_val = vwap_vals[-1]
+
+            if not np.isnan(ema_val) and not np.isnan(vwap_val):
+                if close < ema_val and close < vwap_val and state.stage.value >= 1:
+                    logger.debug(
+                        f"  {ticker}: INVALIDATED - price ${close:.2f} below both EMA ${ema_val:.2f} and VWAP ${vwap_val:.2f}"
+                    )
+                    state.stage = Stage.INVALIDATED
+                    return None
+
+        if state.stage == Stage.WAITING and state.orh > 0:
+            if close > state.orh:
+                state.stage = Stage.ORH_BREAK
+                return self._build_alert(state, closes_arr, highs_arr, lows_arr, volumes_arr)
+            return None
+
+        if state.stage == Stage.ORH_BREAK:
+            if bar_count >= self.ema_period:
+                ema_9 = ema(closes_arr, self.ema_period)
+                vwap_vals = vwap(highs_arr, lows_arr, closes_arr, volumes_arr)
+                slope_vals = ema_slope(ema_9, self.slope_lookback)
+
+                ema_val = ema_9[-1]
+                vwap_val = vwap_vals[-1]
+                slope_val = slope_vals[-1] if not np.isnan(slope_vals[-1]) else 0
+
+                if ema_val > vwap_val and slope_val > 0:
+                    state.stage = Stage.TREND_CONFIRMED
+                    return self._build_alert(state, closes_arr, highs_arr, lows_arr, volumes_arr)
+            return None
+
+        if state.stage == Stage.TREND_CONFIRMED:
+            state.stage = Stage.SETUP_ACTIVE
+
+        if state.stage == Stage.SETUP_ACTIVE:
+            ema_9 = ema(closes_arr, self.ema_period)
+            vwap_vals = vwap(highs_arr, lows_arr, closes_arr, volumes_arr)
+
+            ema_val = ema_9[-1]
+            vwap_val = vwap_vals[-1]
+
+            if np.isnan(ema_val) or np.isnan(vwap_val):
+                return None
+
+            vwap_hold = low <= vwap_val and close > vwap_val
+            ema_tap = low <= ema_val and is_bullish_candle(open_price, high, low, close)
+
+            if vwap_hold or ema_tap:
+                trigger = "VWAP hold" if vwap_hold else "9 EMA tap + bullish candle"
+
+                entry_price = close
+
+                # Geometry guard: pullback entries must still be at/above the
+                # ORH breakout level. Below-ORH entries (deep pullbacks where
+                # VWAP/EMA sit under ORH) underperform sharply in the audit.
+                if state.orh > 0 and entry_price < state.orh - 0.001:
+                    logger.info(
+                        f"  Suppressed {ticker}: entry ${entry_price:.2f} "
+                        f"below ORH ${state.orh:.2f} (deep pullback geometry)"
+                    )
+                    log_floor_decision({
+                        "ts": "",
+                        "ticker": ticker,
+                        "direction": "long",
+                        "entry": round(entry_price, 2),
+                        "orh": round(state.orh, 2),
+                        "skipped": True,
+                        "skip_reason": "long_entry_below_orh",
+                    })
+                    return None
+
+                recent_swing_low = float(np.min(lows_arr[-5:])) if len(lows_arr) >= 5 else low
+                raw_stop = min(recent_swing_low, ema_val) - 0.02
+                risk = entry_price - raw_stop
+                raw_target = entry_price + risk
+                lv = compute_levels(
+                    entry_price=entry_price,
+                    structural_stop_price=raw_stop,
+                    structural_target_price=raw_target,
+                    price=float(close),
+                    daily_atr=state.daily_atr,
+                    ticker=ticker,
+                    direction="long",
+                    config=self.range_config,
+                )
+                log_floor_decision(lv["log_entry"])
+                if lv["skip"]:
+                    logger.info(f"  Suppressed {ticker}: {lv['skip_reason']}")
+                    return None
+
+                state.stage = Stage.ENTRY_SIGNAL
+                state.entry_price = entry_price
+                state.stop_price = lv["stop"]
+                state.target_1r = lv["target"]
+                state.stop_was_widened = lv["stop_was_widened"]
+                state.floor_source = lv["floor_source"]
+
+                logger.info(f"  LONG {ticker}: ENTRY SIGNAL - {trigger} at ${close:.2f}")
+                return self._build_alert(state, closes_arr, highs_arr, lows_arr, volumes_arr, trigger=trigger)
+
+        return None
+
+    def _build_alert(
+        self,
+        state: TickerState,
+        closes: np.ndarray,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        volumes: np.ndarray,
+        trigger: str = "",
+    ) -> Optional[IntradayLongAlert]:
+        """Build an alert if the stage advanced past the last alert."""
+        if state.last_alert_stage == state.stage:
+            return None
+        state.last_alert_stage = state.stage
+
+        ema_9 = ema(closes, self.ema_period)
+        vwap_vals = vwap(highs, lows, closes, volumes)
+        slope_vals = ema_slope(ema_9, self.slope_lookback)
+
+        ema_val = float(ema_9[-1]) if not np.isnan(ema_9[-1]) else 0
+        vwap_val = float(vwap_vals[-1]) if not np.isnan(vwap_vals[-1]) else 0
+        slope_val = float(slope_vals[-1]) if len(slope_vals) > 0 and not np.isnan(slope_vals[-1]) else 0
+
+        messages = {
+            Stage.ORH_BREAK: f"ORH break confirmed (${state.orh:.2f}). Watching for trend confirmation.",
+            Stage.TREND_CONFIRMED: "9 EMA > VWAP, slope up. Setup active - watching for hold.",
+            Stage.ENTRY_SIGNAL: f"ENTRY SIGNAL - {trigger} at ${closes[-1]:.2f}",
+        }
+
+        alert = IntradayLongAlert(
+            ticker=state.ticker,
+            stage=state.stage.name,
+            stage_number=state.stage.value,
+            message=messages.get(state.stage, state.stage.name),
+            orl=state.orl,
+            orh=state.orh,
+            current_price=float(closes[-1]),
+            ema_9=round(ema_val, 2),
+            vwap_level=round(vwap_val, 2),
+            ema_slope_val=round(slope_val, 4),
+            daily_atr=state.daily_atr,
+        )
+
+        if state.stage == Stage.ENTRY_SIGNAL:
+            alert.entry_price = state.entry_price
+            alert.stop_price = state.stop_price
+            alert.target_1r = state.target_1r
+            alert.stop_was_widened = state.stop_was_widened
+            alert.floor_source = state.floor_source
+            alert.exit_plan = (
+                "T1=1R -> move stop to BE. Trail below 9 EMA. "
+                "Exit if price loses EMA + VWAP."
+            )
+            alert.confidence = "HIGH - full checklist confirmed"
+
+        return alert

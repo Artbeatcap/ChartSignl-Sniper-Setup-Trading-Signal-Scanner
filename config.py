@@ -40,9 +40,14 @@ class RangeConfig:
     atr_target_fraction: float = 0.33
     max_stop_pct_of_price: float = 0.05
     max_target_pct_of_price: float = 0.08
-    # Structural stop cap (× daily ATR) before floors; R:R gate; smart target floor
+    # Structural stop cap (× daily ATR) before floors; R:R gate; smart target floor.
+    # min_rr_ratio = 1.0 catches only the structurally broken alerts (target
+    # *closer than* the stop). The post-audit counterfactual showed that
+    # raising it to 1.5 killed ~87% of normal Setup 8 1R-target alerts —
+    # tighten in production via RANGE_MIN_RR_RATIO if desired.
     max_stop_atr_multiple: float = 1.5
-    min_rr_ratio: float = 0.8
+    min_rr_ratio: float = 1.0
+    max_rr_ratio: float = 5.0
     target_floor_activation_threshold: float = 0.25
 
     def __post_init__(self):
@@ -70,6 +75,9 @@ class RangeConfig:
         v = os.getenv("RANGE_MIN_RR_RATIO")
         if v is not None and v != "":
             self.min_rr_ratio = float(v)
+        v = os.getenv("RANGE_MAX_RR_RATIO")
+        if v is not None and v != "":
+            self.max_rr_ratio = float(v)
         v = os.getenv("RANGE_TARGET_FLOOR_ACTIVATION")
         if v is not None and v != "":
             self.target_floor_activation_threshold = float(v)
@@ -157,6 +165,53 @@ class EarningsMissConfig:
 
 
 @dataclass
+class EarningsBeatFadeConfig:
+    """Setup 4: Major Stock Abnormal Gap Fade — earnings/news jump short."""
+
+    report_date_lookback_days: int = 2
+
+    # Abnormal move gates
+    nightly_min_move_atr_multiple: float = 2.0   # news/price gapper path (nightly)
+    min_gap_atr_multiple: float = 1.5            # premarket gap gate (morning)
+    min_gap_up_pct: float = 3.0
+
+    # Major-stock filters
+    major_only: bool = True
+    min_dollar_volume: float = 50_000_000
+    min_price: float = 5.0
+    max_price: float = 500.0
+    near_ath_proximity_pct: float = 3.0            # confidence booster only
+
+    # Intraday confirmation (optional gate — default OFF)
+    require_below_9ema: bool = False
+    ema_period: int = 9
+    add_ema_period: int = 65
+    ema_timeframe_minutes: int = 5
+    supertrend: SupertrendConfig = field(default_factory=SupertrendConfig)
+    exit_time: str = "10:40 AM ET"
+
+    def __post_init__(self):
+        v = os.getenv("EARNINGS_BEAT_NIGHTLY_MIN_MOVE_ATR")
+        if v is not None and v != "":
+            self.nightly_min_move_atr_multiple = float(v)
+        v = os.getenv("EARNINGS_BEAT_MIN_GAP_ATR_MULTIPLE")
+        if v is not None and v != "":
+            self.min_gap_atr_multiple = float(v)
+        v = os.getenv("EARNINGS_BEAT_MIN_GAP_UP_PCT")
+        if v is not None and v != "":
+            self.min_gap_up_pct = float(v)
+        v = os.getenv("EARNINGS_BEAT_MIN_DOLLAR_VOLUME")
+        if v is not None and v != "":
+            self.min_dollar_volume = float(v)
+        v = os.getenv("EARNINGS_BEAT_NEAR_ATH_PCT")
+        if v is not None and v != "":
+            self.near_ath_proximity_pct = float(v)
+        v = os.getenv("EARNINGS_BEAT_REQUIRE_BELOW_9EMA")
+        if v is not None and v != "":
+            self.require_below_9ema = v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass
 class ExhaustionGapConfig:
     """Setup 7: Exhaustion Gap Short — gap and volume thresholds."""
 
@@ -175,11 +230,42 @@ class ExhaustionGapConfig:
 
 
 @dataclass
+class Daily9EmaPullbackConfig:
+    """Setup 12: Daily 9 EMA Pullback Long."""
+
+    min_20d_pct_change: float = 5.0
+    ema_touch_atr_fraction: float = 0.5
+    target_atr_multiple: float = 2.0
+    max_candidates: int = 75
+    ema_period: int = 9
+    atr_period: int = 14
+    supertrend: SupertrendConfig = field(default_factory=SupertrendConfig)
+
+    def __post_init__(self):
+        v = os.getenv("DAILY_9EMA_MIN_20D_PCT_CHANGE")
+        if v is not None and v != "":
+            self.min_20d_pct_change = float(v)
+        v = os.getenv("DAILY_9EMA_TOUCH_ATR_FRACTION")
+        if v is not None and v != "":
+            self.ema_touch_atr_fraction = float(v)
+        v = os.getenv("DAILY_9EMA_TARGET_ATR_MULTIPLE")
+        if v is not None and v != "":
+            self.target_atr_multiple = float(v)
+        v = os.getenv("DAILY_9EMA_MAX_CANDIDATES")
+        if v is not None and v != "":
+            self.max_candidates = int(v)
+
+
+@dataclass
 class AlertConfig:
     """Where and how to deliver alerts."""
     console_output: bool = True
     discord_webhook_url: Optional[str] = None
     slack_webhook_url: Optional[str] = None
+    # Separate webhook(s) for the watch channel — silent shadow stream for
+    # shadow-only setups (e.g. Setup 8 SHORT) and lower-grade alerts.
+    discord_watch_webhook_url: Optional[str] = None
+    slack_watch_webhook_url: Optional[str] = None
     log_file: str = ""
 
     # Email alerts via SMTP (Gmail-friendly defaults)
@@ -194,6 +280,8 @@ class AlertConfig:
     def __post_init__(self):
         self.discord_webhook_url = self.discord_webhook_url or os.getenv("DISCORD_WEBHOOK_URL")
         self.slack_webhook_url = self.slack_webhook_url or os.getenv("SLACK_WEBHOOK_URL")
+        self.discord_watch_webhook_url = self.discord_watch_webhook_url or os.getenv("DISCORD_WATCH_WEBHOOK_URL")
+        self.slack_watch_webhook_url = self.slack_watch_webhook_url or os.getenv("SLACK_WATCH_WEBHOOK_URL")
         self.email_from = self.email_from or os.getenv("ALERT_EMAIL_FROM", "")
         self.email_to = self.email_to or os.getenv("ALERT_EMAIL_TO", "")
         self.email_password = self.email_password or os.getenv("ALERT_EMAIL_PASSWORD", "")
@@ -206,6 +294,10 @@ class AlertConfig:
     @property
     def email_enabled(self) -> bool:
         return bool(self.email_from and self.email_password and self.email_to)
+
+    @property
+    def watch_enabled(self) -> bool:
+        return bool(self.discord_watch_webhook_url or self.slack_watch_webhook_url)
 
 
 @dataclass
@@ -280,16 +372,54 @@ class CatalystConfig:
     """
 
     anthropic_api_key: str = ""
-    model: str = "claude-3-5-sonnet-latest"
+    model: str = "claude-sonnet-4-6"
 
     def __post_init__(self):
         # Reuse existing Anthropic key from env; no new key required.
         self.anthropic_api_key = self.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY", "")
+        self.model = os.getenv("CATALYST_MODEL", self.model)
 
     @property
     def available(self) -> bool:
         """True when catalyst briefing can be used."""
         return bool(self.anthropic_api_key)
+
+
+@dataclass
+class AlpacaNewsConfig:
+    """Optional Alpaca news keys. Missing keys must not block ScannerConfig()."""
+
+    key_id: str = ""
+    secret_key: str = ""
+
+    def __post_init__(self):
+        self.key_id = (
+            self.key_id
+            or os.getenv("APCA_API_KEY_ID", "")
+            or os.getenv("ALPACA_API_KEY", "")
+        )
+        self.secret_key = (
+            self.secret_key
+            or os.getenv("APCA_API_SECRET_KEY", "")
+            or os.getenv("ALPACA_SECRET_KEY", "")
+        )
+
+    @property
+    def available(self) -> bool:
+        return bool(self.key_id and self.secret_key)
+
+
+@dataclass
+class Setup11Config:
+    """Setup 11: Day-1 Catalyst Gap Long — research-only until 20+ events."""
+
+    min_gap_pct: float = 20.0
+    min_rvol: float = 10.0
+    lookback_hours: int = 18
+    min_extension_pct: float = 3.0
+    ema_period: int = 9
+    decision_hour: int = 9
+    decision_minute: int = 45
 
 
 @dataclass
@@ -299,16 +429,21 @@ class ScannerConfig:
     range_floor: RangeConfig = field(default_factory=RangeConfig)
     runner_fade: RunnerFadeConfig = field(default_factory=RunnerFadeConfig)
     earnings_miss: EarningsMissConfig = field(default_factory=EarningsMissConfig)
+    earnings_beat_fade: EarningsBeatFadeConfig = field(default_factory=EarningsBeatFadeConfig)
     exhaustion_gap: ExhaustionGapConfig = field(default_factory=ExhaustionGapConfig)
+    daily_9ema_pullback: Daily9EmaPullbackConfig = field(default_factory=Daily9EmaPullbackConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
     fmp: FmpConfig = field(default_factory=FmpConfig)
     intraday: IntradayConfig = field(default_factory=IntradayConfig)
     catalyst: CatalystConfig = field(default_factory=CatalystConfig)
+    alpaca_news: AlpacaNewsConfig = field(default_factory=AlpacaNewsConfig)
+    setup11: Setup11Config = field(default_factory=Setup11Config)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
     watchlist_file: str = ""
     earnings_watchlist_file: str = ""
+    earnings_beat_watchlist_file: str = ""
     exhaustion_watchlist_file: str = ""
-    timezone: str = "US/Eastern"
+    timezone: str = "America/New_York"
 
     def __post_init__(self):
         if not self.watchlist_file:
@@ -319,6 +454,8 @@ class ScannerConfig:
         data_dir = os.getenv("DATA_DIR", ".")
         if not self.earnings_watchlist_file:
             self.earnings_watchlist_file = os.path.join(data_dir, "watchlist_earnings_miss.json")
+        if not self.earnings_beat_watchlist_file:
+            self.earnings_beat_watchlist_file = os.path.join(data_dir, "watchlist_earnings_beat.json")
         if not self.exhaustion_watchlist_file:
             self.exhaustion_watchlist_file = os.path.join(data_dir, "watchlist_exhaustion_gap.json")
 

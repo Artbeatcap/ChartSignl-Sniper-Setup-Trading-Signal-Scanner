@@ -17,6 +17,8 @@ import json
 import logging
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
+
+from market_clock import now_et, prior_trading_day, today_et
 from pathlib import Path
 from typing import Optional
 
@@ -100,7 +102,7 @@ class EarningsMissScanner:
         Find recent earnings *miss* names that meet liquidity thresholds.
         """
         logger.info("═══ NIGHTLY SCAN: Earnings Miss Short ═══")
-        today = datetime.now().date()
+        today = now_et().date()
         start_date = (today - timedelta(days=self.ec.report_date_lookback_days)).strftime("%Y-%m-%d")
         end_date = today.strftime("%Y-%m-%d")
 
@@ -214,7 +216,7 @@ class EarningsMissScanner:
     def _evaluate_premarket(self, candidate: dict) -> Optional[EarningsMissAlert]:
         """Core premarket evaluation for a single earnings-miss ticker."""
         ticker = candidate["ticker"]
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         bars = self.client.get_intraday_bars(ticker, minutes=self.ec.ema_timeframe_minutes, date=today, extended_hours=True)
         if not bars or len(bars) < self.ec.ema_period + 1:
@@ -306,8 +308,8 @@ class EarningsMissScanner:
             data = json.loads(self.watchlist_path.read_text())
             if data:
                 scan_date = data[0].get("scan_date", "")
-                today = datetime.now().strftime("%Y-%m-%d")
-                yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+                today = today_et().isoformat()
+                yesterday = prior_trading_day(today_et()).isoformat()
                 if scan_date not in (today, yesterday):
                     logger.warning(f"Earnings miss watchlist is stale (from {scan_date}). Run nightly scan again.")
                     return []

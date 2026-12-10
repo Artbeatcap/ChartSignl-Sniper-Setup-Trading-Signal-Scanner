@@ -20,6 +20,15 @@ This is your bread and butter trades."
 import json
 import logging
 from datetime import datetime, timedelta
+
+from live_gap import (
+    quote_premarket,
+    read_rows,
+    record_decision,
+    rows_for_morning,
+    upsert_rows,
+)
+from market_clock import clip_bars, now_et, prior_trading_day, today_et
 from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import Optional
@@ -108,7 +117,7 @@ class RunnerFadeScanner:
         Returns list of qualified candidates.
         """
         logger.info("═══ NIGHTLY SCAN: Prior Day Runner Fade ═══")
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         # Step 1: Get today's top gainers
         logger.info("Fetching gainers snapshot...")
@@ -172,7 +181,7 @@ class RunnerFadeScanner:
         fast-filter dicts — e.g. from UniverseBuilder.screen_runners().
         Does not save the watchlist.
         """
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
         return self._deep_validate_runner_candidates(fast_candidates, today)
 
     def _deep_validate_runner_candidates(
@@ -253,8 +262,27 @@ class RunnerFadeScanner:
         """
         logger.info("═══ MORNING CHECK: Prior Day Runner Fade ═══")
 
-        watchlist = self._load_watchlist()
-        if not watchlist:
+        active, stale = rows_for_morning(self._read_rows(), today_et())
+        stale_closes = 0
+        for row in stale:
+            ticker = row.get("ticker") or "?"
+            quote = quote_premarket(self.client, ticker, minutes=5)
+            prior = quote["prior"]
+            decision = (
+                f"suppress stale watchlist row {row.get('scan_date') or 'missing'}"
+                if prior.ok
+                else f"suppress stale_prev_close wanted {prior.day} got {prior.got}"
+            )
+            record_decision(
+                ticker, prior.day, prior.close, quote["pm"], quote["gap"], quote["atr"],
+                decision, suspect=quote["suspect"], target=quote["target"] if prior.ok else None,
+            )
+            if not prior.ok:
+                stale_closes += 1
+        if stale_closes:
+            logger.info("stale_prev_close: skipped %d ticker(s)", stale_closes)
+        watchlist = active
+        if not watchlist and not stale:
             logger.warning("Watchlist is empty. Run nightly scan first.")
             return []
 
@@ -283,13 +311,26 @@ class RunnerFadeScanner:
         """
         ticker = candidate["ticker"]
         yesterday_high = candidate["yesterday_high"]
-        today = datetime.now().strftime("%Y-%m-%d")
+        live = quote_premarket(self.client, ticker, minutes=5)
+        prior = live["prior"]
+        if not prior.ok or prior.close is None:
+            record_decision(
+                ticker, prior.day, None, live["pm"], None, None,
+                f"suppress stale_prev_close wanted {prior.day} got {prior.got}",
+            )
+            return None
+        today = now_et().strftime("%Y-%m-%d")
 
         # Fetch 5-min bars (includes premarket via extended hours)
-        bars = self.client.get_intraday_bars(ticker, minutes=5, date=today, extended_hours=True)
+        bars = clip_bars(
+            self.client.get_intraday_bars(ticker, minutes=5, date=today, extended_hours=True) or []
+        )
 
         if not bars or len(bars) < 3:
-            logger.debug(f"    {ticker}: insufficient PM bars ({len(bars) if bars else 0})")
+            record_decision(
+                ticker, prior.day, prior.close, live["pm"], live["gap"], live["atr"],
+                "suppress insufficient premarket bars", suspect=live["suspect"],
+            )
             return None
 
         # Only use premarket bars (before 9:30 ET)
@@ -308,7 +349,10 @@ class RunnerFadeScanner:
         # ─── CHECK 1: PM price below yesterday's high ───
         below_yesterday_high = current_price < yesterday_high
         if not below_yesterday_high:
-            logger.debug(f"    {ticker}: PM price ${current_price:.2f} >= yesterday high ${yesterday_high:.2f}")
+            record_decision(
+                ticker, prior.day, prior.close, float(current_price), live["gap"], live["atr"],
+                "suppress PM price above prior high", suspect=live["suspect"], target=live["target"],
+            )
             return None
 
         # ─── CHECK 2: Supertrend is RED ───
@@ -325,7 +369,10 @@ class RunnerFadeScanner:
             is_red = True  # Default to passing if not enough data (EMA is the stronger filter)
 
         if not is_red:
-            logger.debug(f"    {ticker}: supertrend is GREEN (bullish) — no short")
+            record_decision(
+                ticker, prior.day, prior.close, float(current_price), live["gap"], live["atr"],
+                "suppress supertrend not red", suspect=live["suspect"], target=live["target"],
+            )
             return None
 
         # ─── CHECK 3: Price below 9 EMA ───
@@ -334,7 +381,10 @@ class RunnerFadeScanner:
         below_9ema = current_price < ema_9_current
 
         if not below_9ema:
-            logger.debug(f"    {ticker}: price ${current_price:.2f} >= 9 EMA ${ema_9_current:.2f}")
+            record_decision(
+                ticker, prior.day, prior.close, float(current_price), live["gap"], live["atr"],
+                "suppress price above 9 EMA", suspect=live["suspect"], target=live["target"],
+            )
             return None
 
         # ─── ALL CHECKS PASSED — Build alert ───
@@ -365,18 +415,29 @@ class RunnerFadeScanner:
         )
         log_floor_decision(lv["log_entry"])
         if lv["skip"]:
-            logger.info(f"    Suppressed {ticker}: {lv['skip_reason']}")
+            record_decision(
+                ticker, prior.day, prior.close, float(current_price), live["gap"], live["atr"],
+                f"suppress {lv['skip_reason']}", suspect=live["suspect"],
+            )
             return None
 
         adj_stop = lv["stop"]
         adj_target = lv["target"]
         stop_was_widened = lv["stop_was_widened"]
         floor_source = lv["floor_source"]
+        if adj_target is not None and adj_target <= 0:
+            adj_target = None
 
-        exit_plan = (
-            f"Stop ${adj_stop:.2f}. Cover by {self.rc.exit_time}. "
-            f"Target ${adj_target:.2f}."
-        )
+        if adj_target is not None:
+            exit_plan = (
+                f"Stop ${adj_stop:.2f}. Cover by {self.rc.exit_time}. "
+                f"Target ${adj_target:.2f}."
+            )
+        else:
+            exit_plan = (
+                f"Stop ${adj_stop:.2f}. Cover by {self.rc.exit_time}. "
+                "ATR target suppressed (ATR >= price)"
+            )
 
         # Confidence scoring
         confidence_factors = []
@@ -388,6 +449,10 @@ class RunnerFadeScanner:
             confidence_factors.append("triple confirmation")
         confidence = "HIGH" if len(confidence_factors) >= 2 else "MEDIUM"
 
+        record_decision(
+            ticker, prior.day, prior.close, float(current_price), live["gap"], live["atr"],
+            "alert", suspect=live["suspect"], target=adj_target,
+        )
         return MorningAlert(
             ticker=ticker,
             yesterday_high=yesterday_high,
@@ -415,26 +480,19 @@ class RunnerFadeScanner:
     # ═══════════════════════════════════════════════════════════════════
 
     def _save_watchlist(self, candidates: list[RunnerCandidate]):
-        """Save nightly scan results for the morning check."""
-        data = [asdict(c) for c in candidates]
-        self.watchlist_path.write_text(json.dumps(data, indent=2))
-        logger.info(f"Watchlist saved: {self.watchlist_path} ({len(data)} tickers)")
+        """Replace an existing ticker with the newer row. Keep first_seen_date."""
+        incoming = []
+        for candidate in candidates:
+            row = asdict(candidate)
+            row.setdefault("first_seen_date", row.get("scan_date", ""))
+            incoming.append(row)
+        merged = upsert_rows(self._read_rows(), incoming)
+        self.watchlist_path.write_text(json.dumps(merged, indent=2))
+        logger.info(f"Watchlist saved: {self.watchlist_path} ({len(incoming)} from this scan)")
+
+    def _read_rows(self) -> list[dict]:
+        return read_rows(self.watchlist_path)
 
     def _load_watchlist(self) -> list[dict]:
-        """Load the watchlist from the nightly scan."""
-        if not self.watchlist_path.exists():
-            return []
-        try:
-            data = json.loads(self.watchlist_path.read_text())
-            # Validate it's from today or yesterday (not stale)
-            if data:
-                scan_date = data[0].get("scan_date", "")
-                today = datetime.now().strftime("%Y-%m-%d")
-                yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-                if scan_date not in (today, yesterday):
-                    logger.warning(f"Watchlist is stale (from {scan_date}). Run nightly scan again.")
-                    return []
-            return data
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.error(f"Watchlist file corrupt: {e}")
-            return []
+        kept, _stale = rows_for_morning(self._read_rows(), today_et())
+        return kept

@@ -26,6 +26,15 @@ import numpy as np
 from config import ScannerConfig
 from polygon_client import PolygonClient
 from indicators import ema, supertrend, atr, relative_volume
+from live_gap import (
+    guard_short_target,
+    quote_premarket,
+    read_rows,
+    record_decision,
+    rows_for_morning,
+    upsert_rows,
+)
+from market_clock import now_et, today_et
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +97,7 @@ class ExhaustionGapScanner:
         Find gap-up runners using gainers + previous close and session open.
         """
         logger.info("═══ NIGHTLY SCAN: Exhaustion Gap Short ═══")
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_et().strftime("%Y-%m-%d")
 
         gainers = self.client.get_gainers(include_otc=False)
         logger.info(f"  → {len(gainers)} tickers from gainers endpoint")
@@ -116,7 +125,7 @@ class ExhaustionGapScanner:
         Build one ExhaustionGapCandidate from a Polygon snapshot/gainers row (day + prevDay).
         Returns None if thresholds are not met.
         """
-        today = scan_date or datetime.now().strftime("%Y-%m-%d")
+        today = scan_date or now_et().strftime("%Y-%m-%d")
         ticker = g.get("ticker", "")
         day_data = g.get("day", {})
         prev_day = g.get("prevDay", {})
@@ -174,47 +183,91 @@ class ExhaustionGapScanner:
         """Evaluate exhaustion gap watchlist versus premarket price action."""
         logger.info("═══ MORNING CHECK: Exhaustion Gap Short ═══")
 
-        watchlist = self._load_watchlist()
-        if not watchlist:
+        active, stale = rows_for_morning(self._read_rows(), today_et())
+        stale_closes = 0
+        for row in stale:
+            if self._quote_only(row, f"suppress stale watchlist row {row.get('scan_date') or 'missing'}"):
+                stale_closes += 1
+        if not active and not stale:
             logger.info("Exhaustion gap watchlist is empty.")
             return []
 
         alerts: list[ExhaustionGapAlert] = []
-        for candidate in watchlist:
+        for candidate in active:
             ticker = candidate["ticker"]
             logger.info(f"  Checking {ticker}...")
-            alert = self._evaluate_premarket(candidate)
+            alert, missed_close = self._evaluate_premarket(candidate)
+            if missed_close:
+                stale_closes += 1
             if alert:
                 alerts.append(alert)
                 logger.info(f"    🔴 ALERT: {ticker} — exhaustion gap short setup")
             else:
                 logger.info(f"    ○ {ticker} — conditions not met")
 
+        if stale_closes:
+            logger.info("stale_prev_close: skipped %d ticker(s)", stale_closes)
         logger.info(f"═══ MORNING CHECK COMPLETE: {len(alerts)} alerts ═══")
         return alerts
 
-    def _evaluate_premarket(self, candidate: dict) -> Optional[ExhaustionGapAlert]:
-        ticker = candidate["ticker"]
-        today = datetime.now().strftime("%Y-%m-%d")
+    def _quote_only(self, candidate: dict, decision: str) -> bool:
+        """Record a live gap for a row that will not be alerted. Returns True when the daily bar was stale."""
+        ticker = candidate.get("ticker") or "?"
+        quote = quote_premarket(self.client, ticker, minutes=self.gc.ema_timeframe_minutes)
+        prior = quote["prior"]
+        record_decision(
+            ticker,
+            prior.day,
+            prior.close,
+            quote["pm"],
+            quote["gap"],
+            quote["atr"],
+            decision if prior.ok else f"suppress stale_prev_close wanted {prior.day} got {prior.got}",
+            suspect=quote["suspect"],
+            target=quote["target"] if prior.ok else None,
+        )
+        return not prior.ok
 
-        bars = self.client.get_intraday_bars(ticker, minutes=self.gc.ema_timeframe_minutes, date=today, extended_hours=True)
-        if not bars or len(bars) < self.gc.ema_period + 1:
-            return None
+    def _evaluate_premarket(self, candidate: dict) -> tuple[Optional[ExhaustionGapAlert], bool]:
+        ticker = candidate["ticker"]
+        quote = quote_premarket(self.client, ticker, minutes=self.gc.ema_timeframe_minutes)
+        prior = quote["prior"]
+        if not prior.ok or prior.close is None:
+            record_decision(
+                ticker, prior.day, None, quote["pm"], None, None,
+                f"suppress stale_prev_close wanted {prior.day} got {prior.got}",
+            )
+            return None, True
+
+        bars = quote["bars"]
+        gap_pct = quote["gap"]
+        current_price = quote["pm"]
+        if not bars or current_price is None or gap_pct is None or len(bars) < self.gc.ema_period + 1:
+            record_decision(
+                ticker, prior.day, prior.close, current_price, gap_pct, quote["atr"],
+                "suppress insufficient premarket bars",
+                suspect=quote["suspect"],
+            )
+            return None, False
+
+        if gap_pct < self.gc.min_gap_up_pct:
+            record_decision(
+                ticker, prior.day, prior.close, current_price, gap_pct, quote["atr"],
+                f"suppress live gap {gap_pct:+.1f}% below min {self.gc.min_gap_up_pct:.1f}%",
+                suspect=quote["suspect"],
+                target=quote["target"],
+            )
+            return None, False
 
         closes = np.array([b["c"] for b in bars], dtype=float)
         highs = np.array([b["h"] for b in bars], dtype=float)
         lows = np.array([b["l"] for b in bars], dtype=float)
-
-        current_price = float(closes[-1])
         pm_high = float(np.max(highs))
         pm_low = float(np.min(lows))
 
-        # Supertrend direction
         if len(closes) >= self.gc.supertrend.period + 2:
             _, st_dir = supertrend(
-                highs,
-                lows,
-                closes,
+                highs, lows, closes,
                 period=self.gc.supertrend.period,
                 multiplier=self.gc.supertrend.multiplier,
             )
@@ -222,26 +275,30 @@ class ExhaustionGapScanner:
         else:
             is_red = True
 
-        # 9 EMA filter
         ema_9 = ema(closes, self.gc.ema_period)
         ema_9_current = float(ema_9[-1]) if not np.isnan(ema_9[-1]) else current_price
         below_9ema = current_price < ema_9_current
-
         if not (is_red and below_9ema):
-            return None
+            record_decision(
+                ticker, prior.day, prior.close, current_price, gap_pct, quote["atr"],
+                "suppress PM low break not confirmed",
+                suspect=quote["suspect"],
+                target=quote["target"],
+            )
+            return None, False
 
-        daily_atr_val = candidate.get("daily_atr")
-
-        prior_close = candidate.get("close_price", 0.0)
-        gap_open = candidate.get("open_price", 0.0)
-        gap_pct = candidate.get("gap_pct", 0.0)
-
-        entry = f"Short on break below PM low ${pm_low:.2f} after gap-up open ${gap_open:.2f}"
-        if daily_atr_val:
-            target = round(current_price - daily_atr_val, 2)
+        daily_atr_val = quote["atr"]
+        target, target_note = guard_short_target(current_price, daily_atr_val, pm_low)
+        prior_label = f"{prior.close:.2f} ({prior.day.isoformat()})"
+        entry = f"Short on break below PM low ${pm_low:.2f} vs prior close ${prior_label}"
+        if target is not None:
             exit_plan = f"Cover by 10:00 AM ET. ATR target: ${target:.2f} (1 ATR below current)"
+        elif target_note:
+            exit_plan = f"Cover by 10:00 AM ET. {target_note}"
         else:
             exit_plan = "Cover by 10:00 AM ET."
+        if quote["suspect"] and daily_atr_val is not None:
+            exit_plan += " ATR suspect, using median true range of the last 5 sessions."
 
         confidence_factors = []
         if gap_pct >= self.gc.min_gap_up_pct + 5:
@@ -250,89 +307,53 @@ class ExhaustionGapScanner:
             confidence_factors.append("extreme volume")
         if is_red and below_9ema:
             confidence_factors.append("trend aligned")
-
         confidence = "HIGH" if len(confidence_factors) >= 2 else "MEDIUM"
 
+        record_decision(
+            ticker, prior.day, prior.close, current_price, gap_pct, daily_atr_val,
+            "alert",
+            suspect=quote["suspect"],
+            target=target,
+        )
         return ExhaustionGapAlert(
             ticker=ticker,
-            prior_close=prior_close,
-            gap_open=gap_open,
+            prior_close=round(prior.close, 2),
+            gap_open=0.0,
             pm_high=pm_high,
             pm_low=pm_low,
             ema_9_current=round(ema_9_current, 2),
-            daily_atr=daily_atr_val,
-            gap_pct=gap_pct,
+            daily_atr=round(daily_atr_val, 2) if daily_atr_val is not None else None,
+            gap_pct=round(gap_pct, 1),
             pm_price=round(current_price, 2),
             supertrend_direction="RED" if is_red else "GREEN",
             below_9ema=below_9ema,
             entry=entry,
             exit_plan=exit_plan,
             confidence=f"{confidence} ({', '.join(confidence_factors)})" if confidence_factors else confidence,
-            scan_date=candidate.get("scan_date", ""),
-        )
+            scan_date=prior.day.isoformat(),
+        ), False
 
     # ═══════════════════════════════════════════════════════════════════
     # PERSISTENCE
     # ═══════════════════════════════════════════════════════════════════
 
     def _save_watchlist(self, new_candidates: list[ExhaustionGapCandidate]):
-        """Merge new candidates into existing watchlist (don't overwrite)."""
-        existing = self._load_watchlist()
-        existing_tickers = {c.get("ticker") for c in existing}
-
-        merged = list(existing)
-        today_str = datetime.now().strftime("%Y-%m-%d")
-
-        for c in new_candidates:
-            c_dict = asdict(c) if hasattr(c, "__dataclass_fields__") else c
-            ticker = c_dict.get("ticker")
-            if ticker not in existing_tickers:
-                c_dict["first_seen_date"] = c_dict.get("scan_date", today_str)
-                c_dict["days_on_watch"] = 0
-                merged.append(c_dict)
-                logger.info(f"  + New: {ticker}")
-            else:
-                logger.debug(f"  = Already watching: {ticker}")
-
+        """Replace an existing ticker with the newer row. Keep first_seen_date."""
+        existing = self._read_rows()
+        incoming = []
+        for candidate in new_candidates:
+            row = asdict(candidate) if hasattr(candidate, "__dataclass_fields__") else dict(candidate)
+            row.setdefault("first_seen_date", row.get("scan_date", ""))
+            incoming.append(row)
+        merged = upsert_rows(existing, incoming)
         self.watchlist_path.write_text(json.dumps(merged, indent=2))
-        logger.info(
-            f"Exhaustion watchlist: {len(merged)} total "
-            f"({len(new_candidates)} new, {len(existing)} existing)"
-        )
+        logger.info(f"Exhaustion watchlist: {len(merged)} total ({len(incoming)} from this scan)")
+
+    def _read_rows(self) -> list[dict]:
+        return read_rows(self.watchlist_path)
 
     def _load_watchlist(self) -> list[dict]:
-        """Load watchlist, keeping candidates alive for up to max_watch_days."""
-        if not self.watchlist_path.exists():
-            return []
-        try:
-            data = json.loads(self.watchlist_path.read_text())
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            max_days = 5
-
-            active: list[dict] = []
-            for candidate in data:
-                first_seen = candidate.get("first_seen_date", candidate.get("scan_date", ""))
-                if not first_seen:
-                    continue
-                try:
-                    days_old = (
-                        datetime.strptime(today_str, "%Y-%m-%d")
-                        - datetime.strptime(first_seen, "%Y-%m-%d")
-                    ).days
-                except ValueError:
-                    continue
-
-                if days_old <= max_days:
-                    candidate["days_on_watch"] = days_old
-                    active.append(candidate)
-                else:
-                    logger.info(
-                        f"  Dropping {candidate.get('ticker', '?')} — "
-                        f"{days_old} days old (max {max_days})"
-                    )
-
-            return active
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.error(f"Exhaustion gap watchlist file corrupt: {e}")
-            return []
+        """Morning view: only the prior trading day's rows."""
+        kept, _stale = rows_for_morning(self._read_rows(), today_et())
+        return kept
 

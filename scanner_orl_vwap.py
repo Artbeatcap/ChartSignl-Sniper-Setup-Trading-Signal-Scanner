@@ -14,6 +14,7 @@ Stage progression (per ticker):
 Each ticker is tracked independently. State resets each session.
 """
 import logging
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -25,6 +26,18 @@ from indicators import ema, ema_slope, vwap, opening_range, is_bearish_candle
 from range_floors import compute_levels, log_floor_decision
 
 logger = logging.getLogger(__name__)
+
+
+def _short_price_tier_ceiling() -> float:
+    """Audit-derived ceiling above which Setup 8 SHORT bleeds (-0.90R at $150+).
+
+    Override via env: SETUP8_SHORT_MAX_PRICE (set to 0 to disable the filter).
+    """
+    raw = os.getenv("SETUP8_SHORT_MAX_PRICE", "100")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 100.0
 
 
 class Stage(Enum):
@@ -84,6 +97,11 @@ class IntradayAlert:
     confidence: str = ""
     stop_was_widened: bool = False
     floor_source: str = ""
+    # Daily/relative-strength context for the consolidator's regime gate.
+    ema_9_daily: Optional[float] = None
+    daily_supertrend: Optional[str] = None
+    pct_change_5d: Optional[float] = None
+    spy_pct_change_5d: Optional[float] = None
 
 
 class OrlVwapScanner:
@@ -239,6 +257,45 @@ class OrlVwapScanner:
                 trigger = "VWAP reject" if vwap_reject else "9 EMA tap + bearish candle"
 
                 entry_price = close
+
+                # Geometry guard: pullback entries must still be at/below the
+                # ORL breakdown level. Above-ORL entries (deep bounces where
+                # VWAP/EMA sit above ORL) underperform sharply in the audit.
+                if state.orl > 0 and entry_price > state.orl + 0.001:
+                    logger.info(
+                        f"  Suppressed {ticker}: entry ${entry_price:.2f} "
+                        f"above ORL ${state.orl:.2f} (deep bounce geometry)"
+                    )
+                    log_floor_decision({
+                        "ts": "",
+                        "ticker": ticker,
+                        "direction": "short",
+                        "entry": round(entry_price, 2),
+                        "orl": round(state.orl, 2),
+                        "skipped": True,
+                        "skip_reason": "short_entry_above_orl",
+                    })
+                    return None
+
+                # Price-tier filter: the audit's $150+ short bucket was 0%
+                # wins / -0.90R. Block expensive shorts entirely (env-tunable).
+                price_ceiling = _short_price_tier_ceiling()
+                if price_ceiling > 0 and entry_price >= price_ceiling:
+                    logger.info(
+                        f"  Suppressed {ticker}: entry ${entry_price:.2f} "
+                        f">= ${price_ceiling:.2f} (Setup 8 SHORT price-tier filter)"
+                    )
+                    log_floor_decision({
+                        "ts": "",
+                        "ticker": ticker,
+                        "direction": "short",
+                        "entry": round(entry_price, 2),
+                        "price_ceiling": price_ceiling,
+                        "skipped": True,
+                        "skip_reason": f"price_tier_>={price_ceiling:.0f}",
+                    })
+                    return None
+
                 recent_swing_high = float(np.max(highs_arr[-5:])) if len(highs_arr) >= 5 else high
                 raw_stop = max(recent_swing_high, ema_val) + 0.02
                 risk = raw_stop - entry_price

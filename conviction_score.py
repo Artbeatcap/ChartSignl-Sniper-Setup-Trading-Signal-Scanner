@@ -44,6 +44,10 @@ class SetupId(Enum):
     ORL_VWAP_9EMA = 8
     DEAD_CAT_BOUNCE = 9
     BLACK_SWAN_REVERSAL = 10
+    ORH_VWAP_9EMA_LONG = 11
+    DAILY_9EMA_PULLBACK_LONG = 12
+    # Playbook "Setup 11" (day-1 catalyst). Enum 13: VPS already used 11 for ORH.
+    DAY1_CATALYST_GAP_LONG = 13
 
 
 @dataclass
@@ -53,6 +57,10 @@ class TickerFeatures:
     ticker: str = ""
     timestamp: Optional[datetime] = None
     price: float = 0.0
+    ema_9_daily: Optional[float] = None
+    daily_supertrend: Optional[Direction] = None
+    pct_change_5d: Optional[float] = None
+    spy_pct_change_5d: Optional[float] = None
 
 
 @dataclass

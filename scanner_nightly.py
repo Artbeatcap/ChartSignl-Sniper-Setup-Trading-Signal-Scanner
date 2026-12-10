@@ -16,7 +16,9 @@ Output: watchlist.json → consumed by scanner_premarket.py at 8 AM ET
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+from market_clock import now_et
 
 from polygon_client import PolygonClient
 from indicators import atr as calc_atr, relative_volume
@@ -48,7 +50,7 @@ def run_nightly_scan(date: str = "") -> list[dict]:
     # STEP 1: Pull all daily bars (single API call)
     # ─────────────────────────────────────────────
     if not date:
-        date = datetime.now().strftime("%Y-%m-%d")
+        date = now_et().strftime("%Y-%m-%d")
 
     logger.info(f"Fetching grouped daily bars for {date}...")
     all_bars = client.get_grouped_daily(date)

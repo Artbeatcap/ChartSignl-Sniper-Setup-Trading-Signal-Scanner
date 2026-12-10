@@ -1,0 +1,64 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: prefect
+      POSTGRES_USER: prefect
+      POSTGRES_PASSWORD: prefect
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prefect -d prefect"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  prefect-server:
+    image: prefecthq/prefect:2-latest
+    command: ["bash", "-c", "prefect server database upgrade -y && prefect server start"]
+    ports:
+      - "4200:4200"
+    environment:
+      PREFECT_API_URL: http://localhost:4200/api
+      PREFECT_SERVER_API_HOST: 0.0.0.0
+      PREFECT_SERVER_API_PORT: 4200
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect
+    volumes:
+      - ./opt/prefect:/opt/prefect
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  prefect-agent:
+    image: stock-news-agent:latest
+    command: prefect worker start -p stock-news-pool
+    environment:
+      PREFECT_API_URL: http://prefect-server:4200/api
+    env_file:
+      - .env
+      - /etc/optionsplunge/stock-news-sendgrid.env
+    volumes:
+      - ./opt/prefect:/opt/prefect
+    depends_on:
+      - prefect-server
+    restart: always
+    entrypoint: ["/opt/prefect/entrypoint.sh"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+volumes:
+  postgres_data:

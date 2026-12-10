@@ -1,0 +1,6 @@
+{
+  "source": "vps_logs",
+  "label": "~30d VPS log replay (NOT 6-month)",
+  "calendar_days_requested": 180,
+  "note": "Same intraday.log + alerts.log window as prior 30d audits"
+}

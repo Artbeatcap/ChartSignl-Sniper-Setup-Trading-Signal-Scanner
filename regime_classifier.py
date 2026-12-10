@@ -59,8 +59,10 @@ class RegimeConfig:
     # Minimum confidence to commit to a strong regime (else downgrade)
     strong_regime_min_confidence: float = 0.80
 
-    # Intraday change thresholds — only flip regime if these are exceeded
-    intraday_spy_change_threshold: float = 0.03   # 3% SPY move intraday
+    # Intraday change thresholds — sticky, but quicker to loosen bullish regimes
+    # when SPY breaks down during the session.
+    intraday_spy_change_threshold: float = 0.03          # 3% general SPY shock
+    intraday_bull_downside_unlock_threshold: float = -0.015  # -1.5% unlock from bull regimes
     intraday_vix_change_threshold: float = 0.30   # 30% VIX spike intraday
 
 
@@ -290,6 +292,14 @@ class RegimeClassifier:
         Triggers only on genuine intraday events — NOT on pre-session
         conditions that were already baked into the morning classification.
         """
+        # Downside breaks are more costly to miss when starting from a bullish
+        # regime, so loosen faster in that direction.
+        if (
+            self._last_decision is not None
+            and self._last_decision.regime in {MarketRegime.STRONG_BULL, MarketRegime.BULL}
+            and inputs.spy_intraday_pct_change <= self.config.intraday_bull_downside_unlock_threshold
+        ):
+            return True
         # Large intraday SPY move
         if abs(inputs.spy_intraday_pct_change) >= self.config.intraday_spy_change_threshold:
             return True

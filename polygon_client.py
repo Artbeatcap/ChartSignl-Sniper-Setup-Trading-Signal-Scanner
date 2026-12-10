@@ -3,16 +3,48 @@ Polygon.io API Client
 Handles: OHLCV bars, snapshots, gainers, premarket data.
 Rate-limited and fault-tolerant.
 """
-import time
 import logging
+import re
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
 import requests
 
 from config import APIConfig
+from time_utils import et_date_str, now_et
 
 logger = logging.getLogger(__name__)
+
+_API_KEY_QS = re.compile(r"apiKey=[^&\s#]*", re.IGNORECASE)
+
+
+def redact_url(url: str) -> str:
+    """Remove apiKey query values from URL-like strings before logging."""
+    if not url:
+        return url
+    return _API_KEY_QS.sub("apiKey=REDACTED", str(url))
+
+
+class PolygonHTTPError(requests.exceptions.HTTPError):
+    """
+    HTTP error raised by PolygonClient._get when a response comes back with a
+    non-2xx status. Carries status_code, endpoint, and a redacted URL so
+    watchdogs can react to 401/403/429 without parsing log strings.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        endpoint: str,
+        message: str,
+        url: Optional[str] = None,
+        response: Optional[requests.Response] = None,
+    ) -> None:
+        super().__init__(message, response=response)
+        self.status_code = status_code
+        self.endpoint = endpoint
+        self.redacted_url = redact_url(url or "")
 
 
 class PolygonClient:
@@ -41,17 +73,30 @@ class PolygonClient:
         url = f"{self.config.base_url}{endpoint}"
         try:
             resp = self.session.get(url, params=params, timeout=self.config.timeout_seconds)
+            logger.debug("GET %s params=%s", redact_url(resp.url), params)
             resp.raise_for_status()
             return resp.json()
         except requests.exceptions.HTTPError as e:
-            if resp.status_code == 429:
+            status = getattr(resp, "status_code", 0)
+            if status == 429:
                 logger.warning("Rate limited by Polygon. Backing off 30s...")
                 time.sleep(30)
                 return self._get(endpoint, params)  # Retry once
-            logger.error(f"HTTP {resp.status_code} for {endpoint}: {e}")
-            raise
+            logger.error(
+                "HTTP %s for %s: %s",
+                status,
+                endpoint,
+                redact_url(str(e)),
+            )
+            raise PolygonHTTPError(
+                status_code=status,
+                endpoint=endpoint,
+                message=redact_url(str(e)),
+                url=getattr(resp, "url", None),
+                response=resp,
+            ) from e
         except requests.exceptions.RequestException as e:
-            logger.error(f"Request failed for {endpoint}: {e}")
+            logger.error("Request failed for %s: %s", endpoint, redact_url(str(e)))
             raise
 
     # ─── Market Snapshot Endpoints ──────────────────────────────────────
@@ -75,7 +120,7 @@ class PolygonClient:
                     resp.raise_for_status()
                     data = resp.json()
                 except Exception as e:
-                    logger.error(f"Snapshot pagination failed: {e}")
+                    logger.error("Snapshot pagination failed: %s", redact_url(str(e)))
                     raise
             else:
                 data = self._get(endpoint)
@@ -156,8 +201,9 @@ class PolygonClient:
 
     def get_daily_bars(self, ticker: str, days_back: int = 30) -> list[dict]:
         """Convenience: fetch N days of daily OHLCV."""
-        to_date = datetime.now().strftime("%Y-%m-%d")
-        from_date = (datetime.now() - timedelta(days=days_back + 5)).strftime("%Y-%m-%d")
+        # Use ET so "today" aligns with US trading sessions.
+        to_date = et_date_str()
+        from_date = et_date_str(now_et() - timedelta(days=days_back + 5))
         return self.get_aggs(ticker, 1, "day", from_date, to_date)
 
     def get_intraday_bars(
@@ -172,7 +218,8 @@ class PolygonClient:
         If extended_hours=True, includes premarket (4:00 AM) and after-hours.
         Polygon includes extended hours by default in aggs.
         """
-        target_date = date or datetime.now().strftime("%Y-%m-%d")
+        # Default to ET trading day (avoids UTC rollover confusion).
+        target_date = date or et_date_str()
         return self.get_aggs(ticker, minutes, "minute", target_date, target_date)
 
     def get_previous_close(self, ticker: str) -> Optional[dict]:
@@ -187,7 +234,38 @@ class PolygonClient:
         except Exception:
             return None
 
-    # ─── Ticker Details ─────────────────────────────────────────────────
+    # ─── News (backstop) + ticker details ───────────────────────────────
+
+    def get_ticker_news(self, ticker: str, limit: int = 20) -> list[dict]:
+        """
+        GET /v2/reference/news — backstop only.
+
+        Measured ~6h lag on MRNA 2026-08-19; no published-at date filter on
+        this plan. Do not use this to clear Setup 11 before the open.
+        Returns dicts with title, published_utc, publisher (str), article_url.
+        """
+        try:
+            data = self._get(
+                "/v2/reference/news",
+                {"ticker": ticker, "limit": limit, "order": "desc"},
+            )
+        except Exception:
+            logger.warning("Ticker news failed for %s", ticker)
+            return []
+        out = []
+        for row in data.get("results") or []:
+            pub = row.get("publisher") or {}
+            if isinstance(pub, dict):
+                pub_name = pub.get("name") or "massive"
+            else:
+                pub_name = str(pub) if pub else "massive"
+            out.append({
+                "title": row.get("title") or "",
+                "published_utc": row.get("published_utc") or "",
+                "publisher": pub_name,
+                "article_url": row.get("article_url") or "",
+            })
+        return out
 
     def get_ticker_details(self, ticker: str) -> Optional[dict]:
         """

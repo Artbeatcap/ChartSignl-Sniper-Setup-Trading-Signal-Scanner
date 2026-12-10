@@ -26,7 +26,8 @@ BEHAVIORAL GUARDRAILS EMBEDDED:
 """
 
 import logging
-from datetime import datetime
+from market_clock import now_et, today_et
+from premarket_price import resolve_premarket_price
 
 import numpy as np
 
@@ -61,7 +62,7 @@ def run_premarket_scan() -> list[dict]:
         return []
 
     client = PolygonClient()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = today_et().isoformat()
 
     logger.info("=" * 60)
     logger.info("PREMARKET SCAN — Prior Day Runner Fade Check")
@@ -98,8 +99,7 @@ def run_premarket_scan() -> list[dict]:
 
             # Extract premarket price from snapshot
             # Polygon snapshot has: min (current day agg), prevDay, todaysChange
-            pm_data = snapshot.get("min", {})  # Most recent minute bar
-            current_price = pm_data.get("c", 0) or snapshot.get("lastTrade", {}).get("p", 0)
+            current_price = resolve_premarket_price(snapshot, now_et())
 
             if not current_price:
                 logger.warning(f"  {ticker}: No price data in snapshot. Skipping.")

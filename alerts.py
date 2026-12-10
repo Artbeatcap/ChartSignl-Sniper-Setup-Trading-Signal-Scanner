@@ -6,14 +6,14 @@ Designed to be dead simple so you actually read the alerts.
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from delivery import dry_run, post_webhook
+from market_clock import fmt_et, now_et
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-import requests
 
 from config import AlertConfig
 
@@ -36,17 +36,34 @@ def _exit_plan_with_floor(alert) -> str:
     return text
 
 
+def _first_float(alert: Any, *names: str) -> Optional[float]:
+    """Return the first attribute on ``alert`` that coerces to a float, else None."""
+    for name in names:
+        val = getattr(alert, name, None)
+        if val is None:
+            continue
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def format_alert_console(alert) -> str:
     """
     Format a setup alert for terminal display.
     Designed for quick pattern recognition at 8 AM when you're scanning.
     """
+    direction = str(getattr(alert, "direction", "SHORT")).upper()
+    is_long = direction == "LONG"
+    color = GREEN if is_long else RED
+    emoji = "🟡" if is_long else "🔴"
     lines = [
         "",
-        f"{RED}{BOLD}{'━' * 60}{RESET}",
-        f"{RED}{BOLD}  🔴 {getattr(alert, 'setup', 'SETUP')} — {alert.ticker}{RESET}",
-        f"{RED}{BOLD}{'━' * 60}{RESET}",
-        f"  {BOLD}Direction:{RESET}  {RED}{getattr(alert, 'direction', 'SHORT')}{RESET}",
+        f"{color}{BOLD}{'━' * 60}{RESET}",
+        f"{color}{BOLD}  {emoji} {getattr(alert, 'setup', 'SETUP')} — {alert.ticker}{RESET}",
+        f"{color}{BOLD}{'━' * 60}{RESET}",
+        f"  {BOLD}Direction:{RESET}  {color}{direction}{RESET}",
         f"  {BOLD}Confidence:{RESET} {getattr(alert, 'confidence', '')}",
         "",
         f"  {CYAN}{BOLD}KEY LEVELS{RESET}",
@@ -70,6 +87,14 @@ def format_alert_console(alert) -> str:
             f"  Gap Open:        ${getattr(alert, 'gap_open', 0.0):.2f}",
             f"  PM High:         ${getattr(alert, 'pm_high', 0.0):.2f}",
             f"  PM Low:          ${getattr(alert, 'pm_low', 0.0):.2f}  {YELLOW}← break = entry{RESET}",
+        ])
+    if getattr(alert, "setup", "").upper().startswith("DAILY 9 EMA"):
+        lines.extend([
+            f"  Daily Close:     ${getattr(alert, 'close_price', 0.0):.2f}",
+            f"  Today's Low:     ${getattr(alert, 'today_low', 0.0):.2f}",
+            f"  Daily 9 EMA:     ${getattr(alert, 'ema_9_daily', 0.0):.2f}",
+            f"  20d Change:      {getattr(alert, 'pct_change_20d', 0.0):+.1f}%",
+            f"  Swing High:      ${getattr(alert, 'prior_swing_high', 0.0):.2f}",
         ])
 
     if hasattr(alert, "pm_price"):
@@ -97,20 +122,56 @@ def format_alert_console(alert) -> str:
             f"  {DIM}📰 Catalyst: {catalyst}{RESET}",
         ])
 
+    lines.extend(["", f"  {CYAN}{BOLD}STATUS{RESET}"])
+    if hasattr(alert, "below_9ema"):
+        lines.append(f"  Below 9 EMA:     {'✓' if getattr(alert, 'below_9ema', False) else '✗'}")
+    if hasattr(alert, "supertrend_direction"):
+        lines.append(f"  Supertrend:      {color}{getattr(alert, 'supertrend_direction', '')}{RESET}")
+
     lines.extend([
-        "",
-        f"  {CYAN}{BOLD}STATUS{RESET}",
-        f"  Below 9 EMA:     {'✓' if getattr(alert, 'below_9ema', False) else '✗'}",
-        f"  Supertrend:      {RED}{getattr(alert, 'supertrend_direction', '')}{RESET}",
         "",
         f"  {YELLOW}{BOLD}ENTRY:{RESET}  {getattr(alert, 'entry', '')}",
         f"  {YELLOW}{BOLD}EXIT:{RESET}   {_exit_plan_with_floor(alert)}",
         "",
         f"  {DIM}\"Be patient for setups like this. This is your bread and butter trades.\"{RESET}",
-        f"{RED}{BOLD}{'━' * 60}{RESET}",
+        f"{color}{BOLD}{'━' * 60}{RESET}",
         "",
     ])
     return "\n".join(lines)
+
+
+def format_alert_watch_compact(alert) -> str:
+    """One-line compact format for the watch channel (shadow stream)."""
+    direction = str(getattr(alert, "direction", "SHORT")).upper()
+    emoji = "🟡" if direction == "LONG" else "🔴"
+    ticker = getattr(alert, "ticker", "?")
+    setup = getattr(alert, "setup", "?")
+    grade = getattr(alert, "grade", "") or getattr(alert, "confidence", "")
+    score = getattr(alert, "score", None)
+    score_str = f" {score:.2f}" if isinstance(score, (int, float)) else ""
+
+    entry_price = (
+        getattr(alert, "entry_price", None)
+        or getattr(alert, "pm_low", None)
+        or getattr(alert, "current_price", None)
+    )
+    stop = getattr(alert, "stop_price", None)
+    target = getattr(alert, "target_1r", None) or getattr(alert, "target_price", None)
+
+    parts = [f"{emoji} {ticker} {direction} · {setup}"]
+    if grade or score_str:
+        parts.append(f"[{grade}{score_str}]")
+    if entry_price is not None and stop is not None and target is not None:
+        risk = abs(float(entry_price) - float(stop))
+        reward = abs(float(target) - float(entry_price))
+        rr = (reward / risk) if risk > 0 else 0
+        parts.append(
+            f"E ${float(entry_price):.2f} / S ${float(stop):.2f} / T ${float(target):.2f} "
+            f"(R:R {rr:.2f})"
+        )
+    elif entry_price is not None:
+        parts.append(f"E ${float(entry_price):.2f}")
+    return " · ".join(parts)
 
 
 def format_alert_discord(alert) -> dict:
@@ -160,7 +221,7 @@ def format_alert_discord(alert) -> dict:
             "color": 0xFF0000,
             "fields": fields,
             "footer": {"text": "Setup Sniper | \"Be patient. Bread and butter.\""},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_et().isoformat(),
         }]
     }
 
@@ -169,6 +230,32 @@ def format_alert_discord(alert) -> dict:
 
 def format_alert_email_html(alert) -> str:
     """HTML email for a single morning alert. Designed to scan in 5 seconds on your phone."""
+    direction = str(getattr(alert, "direction", "SHORT")).upper()
+    is_long = direction == "LONG"
+    emoji = "🟡" if is_long else "🔴"
+    header_bg = "#2e1a00" if is_long else "#1a1a2e"
+    direction_color = "#66dd66" if is_long else "#ff4444"
+
+    key_rows = ""
+    if hasattr(alert, "pm_high"):
+        key_rows += f'<tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">PM High</td><td style="padding:4px 12px;font-weight:600;">${alert.pm_high:.2f}</td></tr>'
+    if hasattr(alert, "pm_low"):
+        key_rows += f'<tr><td style="padding:4px 12px;color:#ff4;">PM Low (ENTRY)</td><td style="padding:4px 12px;font-weight:700;color:#ffcc00;">${alert.pm_low:.2f}</td></tr>'
+    if hasattr(alert, "pm_price"):
+        key_rows += f'<tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Current PM Price</td><td style="padding:4px 12px;font-weight:600;">${alert.pm_price:.2f}</td></tr>'
+    if hasattr(alert, "ema_9_current"):
+        key_rows += f'<tr><td style="padding:4px 12px;color:#888;">9 EMA (5m)</td><td style="padding:4px 12px;font-weight:600;">${alert.ema_9_current:.2f} ✓</td></tr>'
+    if hasattr(alert, "close_price"):
+        key_rows += f'<tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Daily Close</td><td style="padding:4px 12px;font-weight:600;">${alert.close_price:.2f}</td></tr>'
+    if hasattr(alert, "today_low"):
+        key_rows += f'<tr><td style="padding:4px 12px;color:#888;">Today Low</td><td style="padding:4px 12px;font-weight:600;">${alert.today_low:.2f}</td></tr>'
+    if hasattr(alert, "ema_9_daily"):
+        key_rows += f'<tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Daily 9 EMA</td><td style="padding:4px 12px;font-weight:600;">${alert.ema_9_daily:.2f}</td></tr>'
+    if hasattr(alert, "pct_change_20d"):
+        key_rows += f'<tr><td style="padding:4px 12px;color:#888;">20d Change</td><td style="padding:4px 12px;font-weight:600;">{alert.pct_change_20d:+.1f}%</td></tr>'
+    if hasattr(alert, "prior_swing_high"):
+        key_rows += f'<tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Swing High</td><td style="padding:4px 12px;font-weight:600;">${alert.prior_swing_high:.2f}</td></tr>'
+
     atr_row = ""
     if getattr(alert, "daily_atr", None):
         atr_row = f'<tr><td style="padding:4px 12px;color:#888;">Daily ATR</td><td style="padding:4px 12px;font-weight:600;">${alert.daily_atr:.2f}</td></tr>'
@@ -219,27 +306,24 @@ def format_alert_email_html(alert) -> str:
 
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:500px;margin:0 auto;">
-      <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-        <h2 style="margin:0;font-size:18px;">🔴 {alert.setup}</h2>
-        <h1 style="margin:4px 0 0;font-size:28px;color:#ff4444;">{alert.ticker}</h1>
+      <div style="background:{header_bg};color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
+        <h2 style="margin:0;font-size:18px;">{emoji} {alert.setup}</h2>
+        <h1 style="margin:4px 0 0;font-size:28px;color:{direction_color};">{alert.ticker}</h1>
       </div>
 
       <div style="background:#16213e;color:#eee;padding:16px 20px;">
         <div style="display:flex;gap:20px;margin-bottom:12px;">
-          <div><span style="color:#888;font-size:12px;">DIRECTION</span><br><strong style="color:#ff4444;">SHORT</strong></div>
+          <div><span style="color:#888;font-size:12px;">DIRECTION</span><br><strong style="color:{direction_color};">{direction}</strong></div>
           <div><span style="color:#888;font-size:12px;">CONFIDENCE</span><br><strong>{alert.confidence}</strong></div>
         </div>
 
         <table style="width:100%;border-collapse:collapse;font-size:14px;">
-          <tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">PM High</td><td style="padding:4px 12px;font-weight:600;">${getattr(alert, 'pm_high', 0.0):.2f}</td></tr>
-          <tr><td style="padding:4px 12px;color:#ff4;">PM Low (ENTRY)</td><td style="padding:4px 12px;font-weight:700;color:#ffcc00;">${getattr(alert, 'pm_low', 0.0):.2f}</td></tr>
-          <tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Current PM Price</td><td style="padding:4px 12px;font-weight:600;">${getattr(alert, 'pm_price', 0.0):.2f}</td></tr>
-          <tr><td style="padding:4px 12px;color:#888;">9 EMA (5m)</td><td style="padding:4px 12px;font-weight:600;">${getattr(alert, 'ema_9_current', 0.0):.2f} ✓</td></tr>
+          {key_rows}
           {ema200_row}
           {atr_row}
           {stop_target_rows}
           {extra_rows}
-          <tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Supertrend</td><td style="padding:4px 12px;font-weight:600;color:#ff4444;">{getattr(alert, 'supertrend_direction', '')}</td></tr>
+          <tr style="background:rgba(255,255,255,0.05);"><td style="padding:4px 12px;color:#888;">Supertrend</td><td style="padding:4px 12px;font-weight:600;color:{direction_color};">{getattr(alert, 'supertrend_direction', '')}</td></tr>
           {universe_row}
           {catalyst_row}
         </table>
@@ -252,7 +336,7 @@ def format_alert_email_html(alert) -> str:
 
       <div style="background:#1a1a2e;color:#666;padding:12px 20px;border-radius:0 0 8px 8px;font-size:12px;text-align:center;">
         "Be patient for setups like this. This is your bread and butter trades."<br>
-        Setup Sniper &mdash; {datetime.now().strftime('%Y-%m-%d %H:%M ET')}
+        Setup Sniper &mdash; {fmt_et(now_et())}
       </div>
     </div>
     """
@@ -294,7 +378,7 @@ def format_nightly_email_html(candidates: list) -> str:
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;">
       <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-        <h2 style="margin:0;font-size:18px;">📋 Runner Watchlist — {datetime.now().strftime('%Y-%m-%d')}</h2>
+        <h2 style="margin:0;font-size:18px;">📋 Runner Watchlist — {now_et().strftime('%Y-%m-%d')}</h2>
         <p style="margin:4px 0 0;color:#888;font-size:13px;">{len(candidates)} ticker(s) qualified. Morning check runs at 8:00 AM ET.</p>
       </div>
 
@@ -329,7 +413,7 @@ def format_nightly_summary_console(candidates: list) -> str:
     lines = [
         "",
         f"{CYAN}{BOLD}{'━' * 60}{RESET}",
-        f"{CYAN}{BOLD}  📋 RUNNER WATCHLIST — {datetime.now().strftime('%Y-%m-%d')}{RESET}",
+        f"{CYAN}{BOLD}  📋 RUNNER WATCHLIST — {now_et().strftime('%Y-%m-%d')}{RESET}",
         f"{CYAN}{BOLD}{'━' * 60}{RESET}",
         "",
         f"  {'Ticker':<8} {'Change':>8} {'RelVol':>8} {'Close':>8} {'High':>10} {'ATR':>8}",
@@ -444,15 +528,43 @@ class AlertManager:
         use_c = os.getenv("USE_CONSOLIDATOR", "false").lower() == "true"
         shadow = os.getenv("SHADOW_MODE", "false").lower() == "true"
         if self.consolidator and (use_c or shadow):
-            r = self.consolidator.process_batch(alerts, datetime.now())
+            r = self.consolidator.process_batch(alerts, now_et())
             if shadow:
                 self.consolidator.append_shadow(r.shadow_rows)
             if use_c:
                 for a in r.delivery_order:
                     deliver(a)
+                for a in getattr(r, "watch_order", []) or []:
+                    self.send_watch_alert(a)
                 return
         for a in alerts:
             deliver(a)
+
+    def send_watch_alert(self, alert):
+        """Send a shadow-only alert to the watch channel(s) and persist it.
+
+        Compact one-liner — no email, no console fanfare. Used for setups in
+        SHADOW_ONLY_SETUP_IDS (e.g. Setup 8 SHORT) and lower-grade alerts.
+        """
+        self.enrich_alert(alert)
+        line = format_alert_watch_compact(alert)
+        logger.info(f"[watch] {line}")
+
+        if self.config.discord_watch_webhook_url:
+            post_webhook(
+                self.config.discord_watch_webhook_url,
+                {"content": f"```\n{line}\n```"},
+                "discord-watch",
+            )
+
+        if self.config.slack_watch_webhook_url:
+            post_webhook(
+                self.config.slack_watch_webhook_url,
+                {"text": line},
+                "slack-watch",
+            )
+
+        self._log_alert(alert, stream="watch")
 
     def send_morning_alert(self, alert):
         """Send a setup alert to all configured channels."""
@@ -471,8 +583,22 @@ class AlertManager:
             levels.append(f"{'PM Price':<18} ${alert.pm_price:.2f}")
         if hasattr(alert, "ema_9_current"):
             levels.append(f"{'9 EMA':<18} ${alert.ema_9_current:.2f}")
+        if hasattr(alert, "close_price"):
+            levels.append(f"{'Daily Close':<18} ${alert.close_price:.2f}")
+        if hasattr(alert, "today_low"):
+            levels.append(f"{'Today Low':<18} ${alert.today_low:.2f}")
+        if hasattr(alert, "ema_9_daily"):
+            levels.append(f"{'Daily 9 EMA':<18} ${alert.ema_9_daily:.2f}")
+        if hasattr(alert, "pct_change_20d"):
+            levels.append(f"{'20d Change':<18} {alert.pct_change_20d:+.1f}%")
+        if hasattr(alert, "prior_swing_high"):
+            levels.append(f"{'Swing High':<18} ${alert.prior_swing_high:.2f}")
         if getattr(alert, "daily_atr", None):
             levels.append(f"{'Daily ATR':<18} ${alert.daily_atr:.2f}")
+        if getattr(alert, "stop_price", None) is not None:
+            levels.append(f"{'Stop':<18} ${alert.stop_price:.2f}")
+        if getattr(alert, "target_price", None) is not None:
+            levels.append(f"{'Target':<18} ${alert.target_price:.2f}")
         if getattr(alert, "gap_pct", None) is not None:
             levels.append(f"{'Gap':<18} {alert.gap_pct:+.1f}%")
         if getattr(alert, "eps_surprise_percent", None) is not None:
@@ -481,13 +607,14 @@ class AlertManager:
             levels.append(f"{'Universe':<18} {alert.universe_context}")
         levels_table = "\n".join(levels) if levels else ""
         setup_name = getattr(alert, "setup", "SETUP")
-        direction = getattr(alert, "direction", "SHORT")
+        direction = str(getattr(alert, "direction", "SHORT")).upper()
+        emoji = "🟡" if direction == "LONG" else "🔴"
         entry = getattr(alert, "entry", "")
         exit_plan = getattr(alert, "exit_plan", "")
 
         if self.config.discord_webhook_url:
             content = (
-                f"🔴 **{setup_name} — {alert.ticker}**\n"
+                f"{emoji} **{setup_name} — {alert.ticker} ({direction})**\n"
                 f"```\n{levels_table}\n```\n"
                 f"**Entry:** {entry}\n"
                 f"**Exit:** {exit_plan}"
@@ -502,7 +629,7 @@ class AlertManager:
                             "type": "header",
                             "text": {
                                 "type": "plain_text",
-                                "text": f"🔴 {setup_name} — {alert.ticker}",
+                                "text": f"{emoji} {setup_name} — {alert.ticker}",
                                 "emoji": True,
                             },
                         },
@@ -528,11 +655,11 @@ class AlertManager:
 
         if self.config.email_enabled:
             self._send_email(
-                subject=f"🔴 {getattr(alert, 'setup', 'SETUP')} — {alert.ticker} ({getattr(alert, 'direction', 'SHORT')})",
+                subject=f"{emoji} {getattr(alert, 'setup', 'SETUP')} — {alert.ticker} ({direction})",
                 html=format_alert_email_html(alert),
             )
 
-        self._log_alert(alert)
+        self._log_alert(alert, stream="emitted")
 
     def send_nightly_summary(self, candidates: list):
         """Send the nightly scan summary."""
@@ -627,36 +754,17 @@ class AlertManager:
 
     def _send_discord(self, payload: dict):
         """POST to Discord webhook."""
-        try:
-            resp = requests.post(
-                self.config.discord_webhook_url,
-                json=payload,
-                timeout=5,
-            )
-            if resp.status_code not in (200, 204):
-                logger.warning(f"Discord webhook returned {resp.status_code}")
-            else:
-                logger.debug("Discord alert sent")
-        except Exception as e:
-            logger.error(f"Discord delivery failed: {e}")
+        post_webhook(self.config.discord_webhook_url, payload, "discord")
 
     def _send_slack(self, payload: dict):
         """POST to Slack incoming webhook."""
-        try:
-            resp = requests.post(
-                self.config.slack_webhook_url,
-                json=payload,
-                timeout=5,
-            )
-            if resp.status_code != 200:
-                logger.warning(f"Slack webhook returned {resp.status_code}: {resp.text[:100]}")
-            else:
-                logger.debug("Slack alert sent")
-        except Exception as e:
-            logger.error(f"Slack delivery failed: {e}")
+        post_webhook(self.config.slack_webhook_url, payload, "slack")
 
     def _send_email(self, subject: str, html: str):
         """Send HTML email via SMTP (Gmail-friendly)."""
+        if dry_run():
+            print(json.dumps({"channel": "email", "payload": {"subject": subject}}))
+            return
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
         msg["From"] = f"{self.config.email_sender_name} <{self.config.email_from}>"
@@ -682,8 +790,15 @@ class AlertManager:
 
     # ─── Log File ─────────────────────────────────────────────────────
 
-    def _log_alert(self, alert):
-        """Append alert to log file for journaling. Duck-typed for all setup types."""
+    def _log_alert(self, alert, stream: str = "emitted"):
+        """Append alert to log file for journaling. Duck-typed for all setup types.
+
+        Adds top-level numeric fields (entry_price, stop_price, target_price,
+        orh, orl) so ``scripts/score_alerts.py`` can re-score the log directly
+        without external reconstruction. Keeps the ``levels`` dict and string
+        ``entry``/``exit`` for backward compatibility with anything that reads
+        the old schema.
+        """
         level_fields = [
             "pm_price",
             "pm_high",
@@ -705,11 +820,53 @@ class AlertManager:
             if val is not None:
                 levels[field] = val
 
+        # Numeric entry/stop/target — duck-typed across setup dataclasses.
+        # Setup 8 uses entry_price/stop_price/target_1r, Setup 12 uses
+        # stop_price/target_price, Setup 7 has no stop (PM-low break + cover-by-10am).
+        entry_price = _first_float(alert, "entry_price")
+        stop_price = _first_float(alert, "stop_price")
+        target_price = _first_float(alert, "target_price", "target_1r")
+
+        # Setup 8 geometry context (None for setups that don't expose it).
+        orh = _first_float(alert, "orh")
+        orl = _first_float(alert, "orl")
+
+        # Stable setup_id derived from setup name — survives wording tweaks.
+        setup_name = getattr(alert, "setup", "UNKNOWN")
+        setup_id_name: Optional[str] = None
+        try:
+            from alert_consolidator import _parse_setup_id  # lazy: avoid cycles
+            sid = _parse_setup_id(setup_name)
+            if sid is not None:
+                setup_id_name = sid.name
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"setup_id parse failed for {setup_name}: {e}")
+
+        rr = None
+        if entry_price is not None and stop_price is not None and target_price is not None:
+            risk = abs(entry_price - stop_price)
+            if risk > 0:
+                rr = round(abs(target_price - entry_price) / risk, 3)
+
         entry = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": now_et().isoformat(),
             "ticker": getattr(alert, "ticker", "UNKNOWN"),
-            "setup": getattr(alert, "setup", "UNKNOWN"),
-            "direction": getattr(alert, "direction", ""),
+            "setup": setup_name,
+            "setup_id": setup_id_name,
+            "direction": str(getattr(alert, "direction", "") or ""),
+            "stream": stream,                      # "emitted" or "watch"
+            "grade": getattr(alert, "grade", None),
+            "score": getattr(alert, "score", None),
+            "regime": getattr(alert, "regime", None),
+            # Numeric trade plan — primary source of truth for score_alerts.py
+            "entry_price": entry_price,
+            "stop_price": stop_price,
+            "target_price": target_price,
+            "planned_rr": rr,
+            # Setup 8 breakout-pullback geometry
+            "orh": orh,
+            "orl": orl,
+            # Back-compat: old string fields and levels dict
             "levels": levels,
             "entry": getattr(alert, "entry", ""),
             "exit": getattr(alert, "exit_plan", ""),
@@ -717,6 +874,6 @@ class AlertManager:
         }
         try:
             with open(self.log_path, "a") as f:
-                f.write(json.dumps(entry) + "\n")
+                f.write(json.dumps(entry, default=str) + "\n")
         except Exception as e:
             logger.error(f"Failed to write alert log: {e}")
