@@ -14,7 +14,7 @@ import pytest
 from alerts import AlertManager, render_nightly_table
 from config import AlertConfig, ScannerConfig
 from live_gap import rows_for_morning
-from market_clock import prior_trading_day
+from market_clock import now_et, prior_trading_day
 from scanner_earnings_beat_fade import EarningsBeatFadeCandidate, EarningsBeatFadeScanner
 from scanner_earnings_miss import EarningsMissCandidate
 from scanner_exhaustion_gap import ExhaustionGapCandidate
@@ -229,6 +229,7 @@ def test_kind_is_inferred_or_falls_back_to_move(capsys, caplog):
 
 
 def test_gainer_path_keeps_prior_close_and_shows_last_close(tmp_path, monkeypatch, capsys, caplog):
+    monkeypatch.setenv("MASSIVE_API_KEY", "test-key")
     config = ScannerConfig()
     config.earnings_beat_watchlist_file = str(tmp_path / "beat.json")
     scanner = EarningsBeatFadeScanner(config)
@@ -260,7 +261,8 @@ def test_gainer_path_keeps_prior_close_and_shows_last_close(tmp_path, monkeypatc
     assert kept[0]["last_close"] == pytest.approx(8.43)
 
 
-def test_old_beat_fade_row_without_last_close_renders_close_price(tmp_path, capsys, caplog):
+def test_old_beat_fade_row_without_last_close_renders_close_price(tmp_path, monkeypatch, capsys, caplog):
+    monkeypatch.setenv("MASSIVE_API_KEY", "test-key")
     session = date(2026, 12, 10)
     scan_date = prior_trading_day(session).isoformat()
     row = {
@@ -303,3 +305,15 @@ def test_old_beat_fade_row_without_last_close_renders_close_price(tmp_path, caps
     assert "$8.43" not in blob
     table = render_nightly_table([candidate], "beat_fade")
     assert "$3.21" in table
+
+
+def test_catalyst_note_is_email_and_console_only(capsys, caplog):
+    candidate = _cney_runner()
+    candidate.catalyst = "Test catalyst"
+    slack, _discord, email, console = _deliver([candidate], "runner_fade", capsys, caplog)
+    assert "Test catalyst" in email[0]["html"]
+    assert "📰 Test catalyst" in email[0]["html"]
+    assert "Test catalyst" in console
+    assert "📰 Test catalyst" in console
+    assert "Test catalyst" not in json.dumps(slack)
+    assert now_et().strftime("%Y-%m-%d") in email[0]["html"]

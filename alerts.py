@@ -462,6 +462,14 @@ def nightly_email_subject(kind: str, candidates: list) -> str:
     return f"\U0001f4cb {title} \u2014 {len(candidates)}: {tickers}"
 
 
+def _nightly_catalyst(candidate: Any) -> str:
+    """Non-empty AI note. Slack and Discord tables do not print this."""
+    raw = _nightly_lookup(candidate, "catalyst")
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
 def _nightly_lookup(candidate: Any, field: str) -> Any:
     if isinstance(candidate, dict):
         return candidate.get(field)
@@ -539,6 +547,7 @@ def format_nightly_email_html(candidates: list, kind: Optional[str] = None) -> s
         head += f'<th style="padding:8px 12px;text-align:{align};">{label}</th>'
 
     body = ""
+    span = len(columns)
     for candidate in candidates:
         body += '<tr style="border-bottom:1px solid #2a2a3e;">'
         for _label, field, style in columns:
@@ -550,12 +559,19 @@ def format_nightly_email_html(candidates: list, kind: Optional[str] = None) -> s
             else:
                 body += f'<td style="padding:8px 12px;text-align:right;">{token}</td>'
         body += "</tr>"
+        catalyst = _nightly_catalyst(candidate)
+        if catalyst:
+            body += (
+                f'<tr><td colspan="{span}" style="padding:4px 12px 10px 12px;'
+                f'color:#aaa;font-size:12px;">\U0001f4f0 {catalyst}</td></tr>'
+            )
 
     heading = nightly_heading(kind, len(candidates))
+    dated = f"{heading} \u2014 {now_et().strftime('%Y-%m-%d')}"
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;">
       <div style="background:#1a1a2e;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0;">
-        <h2 style="margin:0;font-size:18px;">\U0001f4cb {heading}</h2>
+        <h2 style="margin:0;font-size:18px;">\U0001f4cb {dated}</h2>
         <p style="margin:4px 0 0;color:#888;font-size:13px;">{nightly_context(kind).replace(chr(10), "<br>")}</p>
       </div>
 
@@ -592,7 +608,14 @@ def format_nightly_summary_console(candidates: list, kind: Optional[str] = None)
             "",
         ])
 
-    table = "\n".join(f"  {line}" for line in render_nightly_table(candidates, kind).splitlines())
+    rendered = render_nightly_table(candidates, kind).splitlines()
+    block = [f"  {rendered[0]}", f"  {rendered[1]}"]
+    for candidate, row in zip(candidates, rendered[2:]):
+        block.append(f"  {row}")
+        catalyst = _nightly_catalyst(candidate)
+        if catalyst:
+            block.append(f"    {DIM}\U0001f4f0 {catalyst}{RESET}")
+    table = "\n".join(block)
     definition = _nightly_spec(kind)["definition"]
     lines = [
         "",
