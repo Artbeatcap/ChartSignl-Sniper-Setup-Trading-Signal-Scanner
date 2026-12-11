@@ -156,7 +156,7 @@ def run_nightly(config: ScannerConfig):
             runner_candidates = list(by_ticker.values())
             runner_scanner._save_watchlist(runner_candidates)
 
-    alert_mgr.send_nightly_summary(runner_candidates)
+    alert_mgr.send_nightly_summary(runner_candidates, kind="runner_fade")
     if not runner_candidates:
         logger.info("Setup 6: No runners qualified. Clean watchlist for tomorrow.")
 
@@ -164,7 +164,7 @@ def run_nightly(config: ScannerConfig):
     earnings_scanner = EarningsMissScanner(config)
     earnings_candidates = earnings_scanner.run_nightly_scan()
     if earnings_candidates:
-        alert_mgr.send_nightly_summary(earnings_candidates)
+        alert_mgr.send_nightly_summary(earnings_candidates, kind="earnings_miss")
 
     # Setup 7: Exhaustion Gap Short + universe-backed gap-ups
     gap_scanner = ExhaustionGapScanner(config)
@@ -187,13 +187,13 @@ def run_nightly(config: ScannerConfig):
         gap_candidates = gap_candidates + extras
 
     if gap_candidates:
-        alert_mgr.send_nightly_summary(gap_candidates)
+        alert_mgr.send_nightly_summary(gap_candidates, kind="exhaustion_gap")
 
     # Setup 4: Major Abnormal Gap Fade (earnings beat/miss or news)
     beat_scanner = EarningsBeatFadeScanner(config)
     beat_candidates = beat_scanner.run_nightly_scan()
     if beat_candidates:
-        alert_mgr.send_nightly_summary(beat_candidates)
+        alert_mgr.send_nightly_summary(beat_candidates, kind="beat_fade")
 
     # Setup 12: Daily 9 EMA Pullback Long
     daily_pullback_scanner = Daily9EmaPullbackScanner(config)

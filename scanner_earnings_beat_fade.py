@@ -55,6 +55,7 @@ class EarningsBeatFadeCandidate:
     scan_date: str
     days_on_watch: int = 0
     first_seen_date: str = ""
+    last_close: Optional[float] = None
 
 
 @dataclass
@@ -266,6 +267,7 @@ class EarningsBeatFadeScanner:
             daily_atr=round(daily_atr, 2) if daily_atr else None,
             move_atr_multiple=round(move_atr, 2) if move_atr else None,
             gap_pct=None,
+            last_close=round(close, 2),
             near_ath=near_ath,
             is_mega_cap=is_mega_cap,
             scan_date=scan_date,
@@ -321,6 +323,7 @@ class EarningsBeatFadeScanner:
             daily_atr=round(daily_atr, 2),
             move_atr_multiple=round(move_atr, 2),
             gap_pct=round(gap_pct, 1),
+            last_close=round(close_price, 2),
             near_ath=near_ath,
             is_mega_cap=is_mega_cap,
             scan_date=scan_date,
