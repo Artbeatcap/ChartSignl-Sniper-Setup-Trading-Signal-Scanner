@@ -25,6 +25,7 @@ Environment:
 from dotenv import load_dotenv
 load_dotenv()
 import argparse
+from datetime import datetime
 import json
 import os
 import sys
@@ -34,6 +35,7 @@ from typing import Optional
 from delivery import delivery_failed, post_webhook, set_dry_run
 from live_gap import format_decision_table, reset_decisions
 from market_clock import (
+    ET,
     SCHEDULES,
     fmt_et,
     is_full_holiday,
@@ -216,6 +218,51 @@ def run_regime(config: ScannerConfig) -> None:
     _run_regime(config)
 
 
+_MORNING_SCANNER_ORDER = (
+    "Runner Fade",
+    "Earnings Miss",
+    "Exhaustion Gap",
+    "Abnormal Gap Fade",
+)
+
+
+def format_empty_morning_line(run_at: datetime, counts: dict[str, int], stale: int) -> str:
+    """Format one plain-text Slack line when a morning check fires zero alerts."""
+    if run_at.tzinfo is None:
+        et_dt = run_at.replace(tzinfo=ET)
+    else:
+        et_dt = run_at.astimezone(ET)
+    hour12 = et_dt.hour % 12 or 12
+    ampm = "AM" if et_dt.hour < 12 else "PM"
+    time_str = f"{hour12}:{et_dt.minute:02d} {ampm} ET"
+
+    total = sum(counts.get(name, 0) for name in _MORNING_SCANNER_ORDER)
+    row_word = "row" if stale == 1 else "rows"
+
+    if total > 0:
+        ticker_word = "ticker" if total == 1 else "tickers"
+        breakdown = ", ".join(
+            f"{name} {counts.get(name, 0)}" for name in _MORNING_SCANNER_ORDER
+        )
+        line = (
+            f"{time_str} Morning Check: no setups triggered. "
+            f"Checked {total} {ticker_word} ({breakdown})."
+        )
+        if stale > 0:
+            line += f" Skipped {stale} stale {row_word}."
+        return line
+
+    if stale > 0:
+        return (
+            f"{time_str} Morning Check: nothing to check. "
+            f"Skipped {stale} stale {row_word}."
+        )
+    return (
+        f"{time_str} Morning Check: nothing to check. "
+        "All four watchlists were empty, so the 4:35 PM nightly scan may not have saved one."
+    )
+
+
 def run_morning(config: ScannerConfig):
     """Morning premarket checks — evaluate all setup watchlists."""
     briefing = None
@@ -269,6 +316,24 @@ def run_morning(config: ScannerConfig):
     print(format_decision_table())
 
     if not total_alerts:
+        counts = {
+            "Runner Fade": getattr(runner_scanner, "checked_count", 0),
+            "Earnings Miss": getattr(earnings_scanner, "checked_count", 0),
+            "Exhaustion Gap": getattr(gap_scanner, "checked_count", 0),
+            "Abnormal Gap Fade": getattr(beat_scanner, "checked_count", 0),
+        }
+        stale_total = (
+            getattr(runner_scanner, "stale_count", 0)
+            + getattr(earnings_scanner, "stale_count", 0)
+            + getattr(gap_scanner, "stale_count", 0)
+            + getattr(beat_scanner, "stale_count", 0)
+        )
+        line = format_empty_morning_line(now_et(), counts, stale_total)
+        logger.info(line)
+        if config.alerts.slack_webhook_url:
+            post_webhook(config.alerts.slack_webhook_url, {"text": line}, "slack")
+        else:
+            logger.warning("empty-run line not posted: SLACK_WEBHOOK_URL is not set")
         logger.info("No setups triggered this morning. Patience is edge.")
         return total_alerts
 

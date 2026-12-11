@@ -261,8 +261,12 @@ class RunnerFadeScanner:
         Returns list of qualified morning alerts.
         """
         logger.info("═══ MORNING CHECK: Prior Day Runner Fade ═══")
+        self.checked_count = 0
+        self.stale_count = 0
 
         active, stale = rows_for_morning(self._read_rows(), today_et())
+        self.stale_count = len(stale)
+        self.checked_count = len(active)
         stale_closes = 0
         for row in stale:
             ticker = row.get("ticker") or "?"

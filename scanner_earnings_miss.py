@@ -193,11 +193,15 @@ class EarningsMissScanner:
     def run_morning_check(self) -> list[EarningsMissAlert]:
         """Evaluate watchlist against premarket 9 EMA + Supertrend."""
         logger.info("═══ MORNING CHECK: Earnings Miss Short ═══")
+        self.checked_count = 0
+        self.stale_count = 0
 
         watchlist = self._load_watchlist()
         if not watchlist:
             logger.info("Earnings miss watchlist is empty.")
             return []
+
+        self.checked_count = len(watchlist)
 
         alerts: list[EarningsMissAlert] = []
         for candidate in watchlist:

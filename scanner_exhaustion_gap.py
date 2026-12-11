@@ -182,8 +182,12 @@ class ExhaustionGapScanner:
     def run_morning_check(self) -> list[ExhaustionGapAlert]:
         """Evaluate exhaustion gap watchlist versus premarket price action."""
         logger.info("═══ MORNING CHECK: Exhaustion Gap Short ═══")
+        self.checked_count = 0
+        self.stale_count = 0
 
         active, stale = rows_for_morning(self._read_rows(), today_et())
+        self.stale_count = len(stale)
+        self.checked_count = len(active)
         stale_closes = 0
         for row in stale:
             if self._quote_only(row, f"suppress stale watchlist row {row.get('scan_date') or 'missing'}"):
